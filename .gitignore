@@ -13,6 +13,7 @@ src-tauri/target/
 
 # App runtime / downloads
 downloads/
+release/
 *.mp4
 *.mkv
 *.ts
