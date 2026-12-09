@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LSD — Live Stream Downloader by Golam Mowla</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="vendor/hls.min.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header & URL Bar -->
+    <header class="card header-card">
+      <div class="header-top">
+        <div class="brand-group">
+          <img src="icon.png" alt="LSD Icon" class="app-icon" />
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1>LSD — Live Stream Downloader</h1>
+              <span id="app-version-pill" class="pill">v1.0.0</span>
+            </div>
+            <p class="subtitle">
+              by <strong>Golam Mowla</strong> • YouTube, Kick, Twitch, Facebook, X &amp; Instagram Live Clipper
+            </p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <div class="theme-segmented" title="Theme Mode">
+            <button class="theme-btn" data-theme-choice="light">Light</button>
+            <button class="theme-btn" data-theme-choice="night">Night</button>
+            <button class="theme-btn active" data-theme-choice="system">System</button>
+          </div>
+          <button id="open-folder-btn" class="btn">Open Downloads</button>
+          <button id="open-settings-btn" class="btn btn-primary">Settings &amp; Updates</button>
+        </div>
+      </div>
+
+      <div class="url-row">
+        <div class="url-input-wrap">
+          <span id="platform-pill" class="platform-badge">Stream</span>
+          <input id="url-input" type="text" placeholder="Paste YouTube, Kick, Twitch, Facebook, X/Twitter, Instagram, or M3U8 link..." />
+        </div>
+        <button id="load-btn" class="btn btn-primary">Load Stream</button>
+        <button id="switch-mode-btn" class="btn hidden">Direct HLS</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left: Video Stage & DVR Timeline -->
+      <section class="card stage-card">
+        <div class="player-box">
+          <div id="placeholder" class="placeholder">
+            <img src="icon.png" alt="LSD" class="placeholder-icon" />
+            <strong>Paste any live stream or VOD URL and click Load Stream</strong>
+            <span>Supports YouTube Live (DVR), Kick, Twitch, Facebook Live, X/Twitter, Instagram &amp; direct HLS. Scrub the video and mark Start [I] &amp; End [O] to cut exact 2–3 minute clips.</span>
+          </div>
+          <iframe id="yt-frame" class="hidden" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+          <video id="hls-video" class="hidden" controls playsinline></video>
+        </div>
+
+        <div class="stream-bar">
+          <div id="stream-title" class="stream-title muted">No stream loaded</div>
+          <div class="stream-badges">
+            <span id="player-mode-badge" class="pill hidden">Player</span>
+            <span id="stream-status-badge" class="pill">Idle</span>
+          </div>
+        </div>
+
+        <!-- Visual DVR Range Scrubber -->
+        <div class="timeline-section">
+          <div class="timeline-header">
+            <span class="muted">Timeline Range Scrubber</span>
+            <span id="timeline-cut-summary" class="mono">Cut: 00:00:00 → 00:03:00 (03:00)</span>
+          </div>
+          <div id="timeline-track" class="timeline-track" title="Click to seek playhead">
+            <div id="range-fill" class="range-fill"></div>
+            <div id="in-marker" class="marker marker-in"><span>IN</span></div>
+            <div id="out-marker" class="marker marker-out"><span>OUT</span></div>
+            <div id="playhead-needle" class="playhead-needle"></div>
+          </div>
+          <div class="timeline-labels mono">
+            <span>00:00:00</span>
+            <span id="timeline-mid">00:00:00</span>
+            <span id="timeline-end">00:00:00</span>
+          </div>
+        </div>
+
+        <!-- Transport & Mark Toolbar -->
+        <div class="mark-toolbar">
+          <div class="playhead-card">
+            <span class="playhead-lbl">Playhead</span>
+            <span id="playhead-readout" class="mono">00:00:00</span>
+          </div>
+          <button id="mark-start-btn" class="btn btn-green">Mark Start [I]</button>
+          <button id="mark-end-btn" class="btn btn-red">Mark End [O]</button>
+          <button id="plus-2m-btn" class="btn btn-sm">+2 min</button>
+          <button id="plus-3m-btn" class="btn btn-sm">+3 min</button>
+          <button id="preview-btn" class="btn btn-amber">Preview Cut [P]</button>
+        </div>
+
+        <div class="shortcuts-bar">
+          <span><kbd>I</kbd> Mark Start</span>
+          <span><kbd>O</kbd> Mark End</span>
+          <span><kbd>P</kbd> Preview</span>
+          <span><kbd>Space</kbd> Play/Pause</span>
+          <span><kbd>←</kbd>/<kbd>→</kbd> Seek 5s</span>
+        </div>
+      </section>
+
+      <!-- Right: Cut Controls, Queue, and Downloads -->
+      <aside class="side-panel">
+        <div class="card">
+          <div class="card-head">
+            <h2>Cut Range &amp; Export</h2>
+            <span id="preview-indicator" class="muted small">Ready</span>
+          </div>
+          <div class="card-body">
+            <div class="time-row">
+              <span class="lbl lbl-start">START</span>
+              <input id="start-input" class="input mono time-input" value="00:00:00" />
+              <div class="nudge-group">
+                <button class="btn btn-sm" data-nudge="start" data-delta="-5">-5s</button>
+                <button class="btn btn-sm" data-nudge="start" data-delta="-1">-1s</button>
+                <button class="btn btn-sm" data-nudge="start" data-delta="1">+1s</button>
+                <button class="btn btn-sm" data-nudge="start" data-delta="5">+5s</button>
+                <button id="jump-start-btn" class="btn btn-sm">Jump</button>
+              </div>
+            </div>
+
+            <div class="time-row">
+              <span class="lbl lbl-end">END</span>
+              <input id="end-input" class="input mono time-input" value="00:03:00" />
+              <div class="nudge-group">
+                <button class="btn btn-sm" data-nudge="end" data-delta="-5">-5s</button>
+                <button class="btn btn-sm" data-nudge="end" data-delta="-1">-1s</button>
+                <button class="btn btn-sm" data-nudge="end" data-delta="1">+1s</button>
+                <button class="btn btn-sm" data-nudge="end" data-delta="5">+5s</button>
+                <button id="jump-end-btn" class="btn btn-sm">Jump</button>
+              </div>
+            </div>
+
+            <div class="duration-row">
+              <span class="muted">Selected Clip Length</span>
+              <span id="clip-length-label" class="mono bold accent-text">00:03:00 (180s)</span>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                <span>Quality</span>
+                <select id="quality-select" class="input">
+                  <option value="720" selected>720p (Fast &amp; Clean)</option>
+                  <option value="1080">1080p HD</option>
+                  <option value="best">Best Available</option>
+                  <option value="480">480p (Small File)</option>
+                  <option value="audio">Audio Only</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Auto-Split Chunks</span>
+                <select id="chunk-select" class="input">
+                  <option value="" selected>Single Clip (No Split)</option>
+                  <option value="2m">Every 2 Minutes</option>
+                  <option value="2m30s">Every 2.5 Minutes</option>
+                  <option value="3m">Every 3 Minutes</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid-2 align-center">
+              <label class="checkbox-label">
+                <input id="accurate-check" type="checkbox" />
+                Frame-accurate cut (re-encode)
+              </label>
+              <label class="field">
+                <span>Cookies (FB / IG / X)</span>
+                <select id="cookies-select" class="input">
+                  <option value="" selected>None (Public)</option>
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Edge</option>
+                  <option value="firefox">Firefox</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="action-grid">
+              <button id="download-now-btn" class="btn btn-primary">Download Clip Now</button>
+              <button id="add-queue-btn" class="btn">+ Add to Queue</button>
+            </div>
+
+            <button id="from-now-btn" class="btn btn-subtle" title="Record from current live moment (useful when a stream has no rewind/DVR)">
+              Record 3 min From Right Now (Live Edge)
+            </button>
+          </div>
+        </div>
+
+        <div id="queue-card" class="card hidden">
+          <div class="card-head">
+            <h2>Marked Queue (<span id="queue-count">0</span>)</h2>
+            <button id="download-queue-btn" class="btn btn-green btn-sm">Download All</button>
+          </div>
+          <div id="queue-list" class="card-body compact-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Downloads &amp; Progress</h2>
+            <span id="output-dir-label" class="muted small mono truncate-path"></span>
+          </div>
+          <div id="jobs-list" class="card-body compact-list">
+            <div class="muted small">No downloads started yet.</div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Settings, Dependencies & GitHub Updater Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card card">
+      <div class="card-head">
+        <div class="brand-group">
+          <img src="icon.png" alt="LSD" class="modal-icon" />
+          <div>
+            <h2>Settings, Dependencies &amp; Updates</h2>
+            <div class="muted small">LSD — Live Stream Downloader <span id="modal-version">v1.0.0</span> by Golam Mowla</div>
+          </div>
+        </div>
+        <button id="close-settings-btn" class="btn btn-sm">Close</button>
+      </div>
+
+      <div class="card-body">
+        <!-- Theme Selection -->
+        <div class="settings-block">
+          <div class="block-head">
+            <span class="block-title">Appearance Theme</span>
+            <div class="theme-segmented">
+              <button class="theme-btn" data-theme-choice="light">Light</button>
+              <button class="theme-btn" data-theme-choice="night">Night</button>
+              <button class="theme-btn" data-theme-choice="system">System</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Required Tools Download & Update -->
+        <div class="settings-block">
+          <div class="block-head">
+            <span class="block-title">Required Tools (Download / Update)</span>
+            <button id="update-all-deps-btn" class="btn btn-primary btn-sm">Download / Update All</button>
+          </div>
+          <div id="deps-list" class="deps-list">
+            <div class="muted small">Checking installed tools...</div>
+          </div>
+        </div>
+
+        <!-- GitHub App Updater -->
+        <div class="settings-block">
+          <div class="block-head">
+            <div>
+              <div class="block-title">Update App from GitHub</div>
+              <div id="gh-repo-label" class="muted small mono">golam-mowla/LSD-live-stream-downloader</div>
+            </div>
+            <button id="check-gh-btn" class="btn btn-sm">Check GitHub Update</button>
+          </div>
+          <div id="gh-status-box" class="muted small">Click "Check GitHub Update" to verify latest release.</div>
+        </div>
+
+        <!-- Output Folder -->
+        <div class="settings-block">
+          <span class="block-title">Downloads Folder</span>
+          <div class="folder-row">
+            <input id="settings-outdir-input" class="input mono" type="text" />
+            <button id="save-outdir-btn" class="btn btn-sm btn-primary">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
