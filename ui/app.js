@@ -554,11 +554,13 @@ function jumpToLive() {
   }
 }
 
-// Auto-resume if a live HLS stream reaches the current playlist end before the next segment arrives
+// Auto-resume at the exact live position (never reset to 00:00:00) if HLS hits playlist end
 els.hlsVideo.addEventListener("ended", () => {
   if (state.isLive && state.playerMode === "hls") {
+    const resumeAt = Math.max(0, (els.hlsVideo.duration || els.hlsVideo.currentTime || 0) - 4);
     setTimeout(() => {
-      if (state.hlsInstance) state.hlsInstance.startLoad(-1);
+      if (state.hlsInstance) state.hlsInstance.startLoad(resumeAt);
+      els.hlsVideo.currentTime = resumeAt;
       els.hlsVideo.play().catch(() => {});
     }, 1500);
   }
