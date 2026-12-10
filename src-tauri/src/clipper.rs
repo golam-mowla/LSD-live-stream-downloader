@@ -396,14 +396,7 @@ pub async fn extract_browser_stream(
     cookies_from_browser: Option<&str>,
     proxy_port: u16,
 ) -> Result<BrowserStreamResult, String> {
-    // For Kick live channel URLs, use live-edge HLS for smooth real-time playback (like Twitch);
-    // download_segment() still resolves Kick's ongoing VOD for past timestamp slicing.
-    let is_kick_ch = is_kick_channel_url(raw_url).is_some();
-    let (effective_url, used_kick_vod) = if is_kick_ch {
-        (raw_url.to_string(), false)
-    } else {
-        resolve_dvr_url(raw_url, cookies_from_browser).await
-    };
+    let (effective_url, used_kick_vod) = resolve_dvr_url(raw_url, cookies_from_browser).await;
     let is_kick_vod = used_kick_vod || is_kick_vod_url(&effective_url);
 
     let mut base_args = vec![
@@ -417,7 +410,7 @@ pub async fn extract_browser_stream(
     }
 
     let mut used_live_from_start = false;
-    let info = if is_kick_vod || is_kick_ch {
+    let info = if is_kick_vod {
         let mut args = base_args.clone();
         args.push("--no-live-from-start".to_string());
         args.push(effective_url.clone());
