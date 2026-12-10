@@ -276,8 +276,9 @@ async function loadDirectStream(url) {
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         startPosition: -1,
-        liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 8,
+        liveSyncDurationCount: 4,
+        liveMaxLatencyDurationCount: 10,
+        fragLoadingMaxRetry: 6,
       });
       hls.loadSource(playableUrl);
       hls.attachMedia(els.hlsVideo);
@@ -547,11 +548,21 @@ function jumpToLive() {
     if (state.hlsInstance && Number.isFinite(state.hlsInstance.liveSyncPosition)) {
       els.hlsVideo.currentTime = state.hlsInstance.liveSyncPosition;
     } else if (els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
-      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 3);
+      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 8);
     }
     els.hlsVideo.play().catch(() => {});
   }
 }
+
+// Auto-resume if a live HLS stream reaches the current playlist end before the next segment arrives
+els.hlsVideo.addEventListener("ended", () => {
+  if (state.isLive && state.playerMode === "hls") {
+    setTimeout(() => {
+      if (state.hlsInstance) state.hlsInstance.startLoad(-1);
+      els.hlsVideo.play().catch(() => {});
+    }, 1500);
+  }
+});
 
 els.markStartBtn.onclick = markStart;
 els.markEndBtn.onclick = markEnd;
