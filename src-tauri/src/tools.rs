@@ -291,7 +291,7 @@ where
             let tmp_zip = bin_dir.join("ffmpeg_download.zip");
             download_file_with_progress(
                 &client,
-                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
                 &tmp_zip,
                 id,
                 "Downloading FFmpeg",
@@ -392,6 +392,34 @@ pub async fn check_github_update() -> Result<GitHubUpdateInfo, String> {
     }
 
     if !resp.status().is_success() {
+        // Fallback to non-API GitHub redirect if API rate-limited (403)
+        let web_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+        let web_resp = client
+            .get(&web_url)
+            .header("User-Agent", "LSD-Updater")
+            .send()
+            .await
+            .map_err(|e| format!("GitHub check failed: {e}"))?;
+        let final_url = web_resp.url().to_string();
+        let tag = final_url
+            .rsplit('/')
+            .next()
+            .unwrap_or(APP_VERSION)
+            .to_string();
+        if tag.starts_with('v') {
+            let update_available = normalize_semver(&tag) > normalize_semver(APP_VERSION);
+            return Ok(GitHubUpdateInfo {
+                current_version: format!("v{APP_VERSION}"),
+                latest_version: tag.clone(),
+                update_available,
+                release_url: final_url,
+                asset_url: Some(format!(
+                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LSD-{tag}-x64-setup.exe"
+                )),
+                asset_name: Some(format!("LSD-{tag}-x64-setup.exe")),
+                notes: "Checked via GitHub Releases.".to_string(),
+            });
+        }
         return Err(format!("GitHub API returned HTTP {}", resp.status()));
     }
 

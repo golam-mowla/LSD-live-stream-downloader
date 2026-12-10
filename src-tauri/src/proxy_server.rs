@@ -177,6 +177,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, Query(q): Query<Prox
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+                (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
                 (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
             ],
             rewritten,

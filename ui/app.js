@@ -50,6 +50,7 @@ const els = {
   markEndBtn: document.getElementById("mark-end-btn"),
   plus2mBtn: document.getElementById("plus-2m-btn"),
   plus3mBtn: document.getElementById("plus-3m-btn"),
+  goLiveBtn: document.getElementById("go-live-btn"),
   previewBtn: document.getElementById("preview-btn"),
   previewIndicator: document.getElementById("preview-indicator"),
   startInput: document.getElementById("start-input"),
@@ -270,10 +271,19 @@ async function loadDirectStream(url) {
     }
     const playableUrl = data.proxy_url || data.stream_url;
     if (data.is_hls && window.Hls && Hls.isSupported()) {
-      const hls = new Hls({ enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60 });
+      const hls = new Hls({
+        enableWorker: true,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        startPosition: -1,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 8,
+      });
       hls.loadSource(playableUrl);
       hls.attachMedia(els.hlsVideo);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => els.hlsVideo.play().catch(() => {}));
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        els.hlsVideo.play().catch(() => {});
+      });
       state.hlsInstance = hls;
     } else {
       els.hlsVideo.src = playableUrl;
@@ -313,6 +323,7 @@ async function loadStream() {
     state.isLive = Boolean(info.is_live);
     els.streamStatusBadge.className = "pill " + (state.isLive ? "live" : "vod");
     els.streamStatusBadge.textContent = state.isLive ? "LIVE" : "VOD / Ended";
+    els.goLiveBtn.classList.toggle("hidden", !state.isLive);
   } catch (err) {
     els.streamTitle.textContent = String(err);
     els.streamStatusBadge.textContent = "Error";
@@ -527,10 +538,26 @@ els.timelineTrack.addEventListener("click", (e) => {
   seekTo(ratio * getDuration());
 });
 
+function jumpToLive() {
+  if (state.playerMode === "yt") {
+    const dur = getDuration();
+    seekTo(Math.max(0, dur - 2));
+    playVideo();
+  } else if (state.playerMode === "hls") {
+    if (state.hlsInstance && Number.isFinite(state.hlsInstance.liveSyncPosition)) {
+      els.hlsVideo.currentTime = state.hlsInstance.liveSyncPosition;
+    } else if (els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
+      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 3);
+    }
+    els.hlsVideo.play().catch(() => {});
+  }
+}
+
 els.markStartBtn.onclick = markStart;
 els.markEndBtn.onclick = markEnd;
 els.plus2mBtn.onclick = () => setEndOffset(120);
 els.plus3mBtn.onclick = () => setEndOffset(180);
+els.goLiveBtn.onclick = jumpToLive;
 els.previewBtn.onclick = startPreview;
 els.jumpStartBtn.onclick = () => { const s = parseTime(els.startInput.value); if (s !== null) seekTo(s); };
 els.jumpEndBtn.onclick = () => { const e = parseTime(els.endInput.value); if (e !== null) seekTo(e); };

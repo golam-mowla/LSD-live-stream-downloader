@@ -1,6 +1,6 @@
 [package]
 name = "lsd-live-stream-downloader"
-version = "1.0.0"
+version = "1.0.1"
 description = "LSD — Live Stream Downloader by Golam Mowla"
 authors = ["Golam Mowla"]
 edition = "2021"
