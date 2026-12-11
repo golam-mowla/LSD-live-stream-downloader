@@ -20,6 +20,10 @@ struct ProxyState {
 #[derive(Deserialize)]
 struct ProxyQuery {
     url: String,
+    /// When `1`, the playlist is an ongoing recording (e.g. a Kick VOD of a live stream).
+    /// We strip VOD/ENDLIST markers so hls.js keeps polling the playlist for new segments.
+    #[serde(default)]
+    live: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -96,13 +100,20 @@ setInterval(() => {
 </html>
 "#;
 
-pub fn rewrite_m3u8_for_proxy(playlist_text: &str, base_url: &str) -> String {
+pub fn rewrite_m3u8_for_proxy(playlist_text: &str, base_url: &str, live: bool) -> String {
+    let live_suffix = if live { "&live=1" } else { "" };
     let base = Url::parse(base_url).ok();
     let uri_re = Regex::new(r#"URI="([^"]+)""#).expect("valid regex");
     let mut out = String::with_capacity(playlist_text.len() + 256);
 
     for line in playlist_text.lines() {
         let trimmed = line.trim();
+        if live
+            && (trimmed.eq_ignore_ascii_case("#EXT-X-ENDLIST")
+                || trimmed.eq_ignore_ascii_case("#EXT-X-PLAYLIST-TYPE:VOD"))
+        {
+            continue;
+        }
         if trimmed.is_empty() {
             out.push_str(line);
             out.push('\n');
@@ -117,7 +128,7 @@ pub fn rewrite_m3u8_for_proxy(playlist_text: &str, base_url: &str) -> String {
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| raw_uri.to_string());
                 let enc: String = url::form_urlencoded::byte_serialize(abs.as_bytes()).collect();
-                format!(r#"URI="/proxy?url={enc}""#)
+                format!(r#"URI="/proxy?url={enc}{live_suffix}""#)
             });
             out.push_str(&replaced);
             out.push('\n');
@@ -128,7 +139,7 @@ pub fn rewrite_m3u8_for_proxy(playlist_text: &str, base_url: &str) -> String {
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| trimmed.to_string());
             let enc: String = url::form_urlencoded::byte_serialize(abs.as_bytes()).collect();
-            out.push_str(&format!("/proxy?url={enc}\n"));
+            out.push_str(&format!("/proxy?url={enc}{live_suffix}\n"));
         }
     }
     out
@@ -172,7 +183,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, Query(q): Query<Prox
 
     if is_m3u8 {
         let text = String::from_utf8_lossy(&bytes);
-        let rewritten = rewrite_m3u8_for_proxy(&text, &final_url);
+        let rewritten = rewrite_m3u8_for_proxy(&text, &final_url, q.live == Some(1));
         return (
             StatusCode::OK,
             [

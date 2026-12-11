@@ -289,7 +289,7 @@ pub async fn resolve_dvr_url(raw_url: &str, cookies_from_browser: Option<&str>) 
 }
 
 pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> Result<ProbeResult, String> {
-    let (effective_url, _) = resolve_dvr_url(raw_url, cookies_from_browser).await;
+    let (effective_url, used_kick_vod) = resolve_dvr_url(raw_url, cookies_from_browser).await;
     let mut args = vec![
         "-J".to_string(),
         "--no-warnings".to_string(),
@@ -308,7 +308,8 @@ pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> 
         .and_then(|v| v.as_str())
         .unwrap_or(raw_url)
         .to_string();
-    let is_live = info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
+    // A Kick ongoing-VOD URL reports is_live=false, but the stream is still being recorded.
+    let is_live = used_kick_vod || info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
     let duration = info.get("duration").and_then(|v| v.as_f64());
 
     Ok(ProbeResult {
@@ -442,7 +443,8 @@ pub async fn extract_browser_stream(
 
     let proxy_url = if is_hls {
         let enc: String = url::form_urlencoded::byte_serialize(stream_url.as_bytes()).collect();
-        format!("http://127.0.0.1:{proxy_port}/proxy?url={enc}")
+        let live_flag = if used_kick_vod { "&live=1" } else { "" };
+        format!("http://127.0.0.1:{proxy_port}/proxy?url={enc}{live_flag}")
     } else {
         stream_url.clone()
     };
