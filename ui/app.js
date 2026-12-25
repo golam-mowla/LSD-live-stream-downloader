@@ -82,6 +82,12 @@ const els = {
   cookiesTextarea: document.getElementById("cookies-textarea"),
   saveCookiesBtn: document.getElementById("save-cookies-btn"),
   clearCookiesBtn: document.getElementById("clear-cookies-btn"),
+  updatePromptModal: document.getElementById("update-prompt-modal"),
+  updatePromptSubtitle: document.getElementById("update-prompt-subtitle"),
+  updatePromptMsg: document.getElementById("update-prompt-msg"),
+  updateNowBtn: document.getElementById("update-now-btn"),
+  updateLaterBtn: document.getElementById("update-later-btn"),
+  updateDismissBtn: document.getElementById("update-dismiss-btn"),
 };
 
 function fmtTime(sec) {
@@ -767,6 +773,41 @@ async function init() {
 
   refreshJobs();
   updateTimelineAndLength();
+  checkStartupUpdate();
+}
+
+function closeUpdatePrompt() {
+  els.updatePromptModal.classList.add("hidden");
+}
+
+els.updateLaterBtn.onclick = closeUpdatePrompt;
+els.updateDismissBtn.onclick = closeUpdatePrompt;
+
+async function checkStartupUpdate() {
+  try {
+    const info = await invoke("cmd_check_github_update");
+    state.ghUpdate = info;
+    if (info.update_available && info.asset_url && info.asset_name) {
+      els.updatePromptSubtitle.textContent = `${info.current_version} → ${info.latest_version}`;
+      els.updatePromptMsg.textContent = `New version ${info.latest_version} is available on GitHub. Do you want to download and install the update now?`;
+      els.updatePromptModal.classList.remove("hidden");
+      els.updateNowBtn.onclick = async () => {
+        els.updateNowBtn.disabled = true;
+        els.updateNowBtn.textContent = "Downloading...";
+        try {
+          await invoke("cmd_install_github_update", {
+            assetUrl: info.asset_url,
+            assetName: info.asset_name,
+          });
+          closeUpdatePrompt();
+        } catch (err) {
+          els.updatePromptMsg.textContent = `Update failed: ${err}`;
+          els.updateNowBtn.disabled = false;
+          els.updateNowBtn.textContent = "Update Now";
+        }
+      };
+    }
+  } catch (_) {}
 }
 
 init().catch((err) => {

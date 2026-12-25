@@ -219,6 +219,29 @@
     </main>
   </div>
 
+  <!-- Startup Update Available Prompt Modal -->
+  <div id="update-prompt-modal" class="modal-backdrop hidden">
+    <div class="modal-card card" style="max-width:420px;">
+      <div class="card-head">
+        <div class="brand-group">
+          <img src="icon.png" alt="LSD" class="modal-icon" />
+          <div>
+            <h2>Update Available</h2>
+            <div id="update-prompt-subtitle" class="muted small">A new version of LSD is ready</div>
+          </div>
+        </div>
+        <button id="update-later-btn" class="btn btn-sm">Later</button>
+      </div>
+      <div class="card-body">
+        <p id="update-prompt-msg" class="small" style="margin:0;">A new version is available on GitHub. Do you want to update now?</p>
+        <div class="action-grid">
+          <button id="update-now-btn" class="btn btn-primary">Update Now</button>
+          <button id="update-dismiss-btn" class="btn">Later</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Settings, Dependencies & GitHub Updater Modal -->
   <div id="settings-modal" class="modal-backdrop hidden">
     <div class="modal-card card">
