@@ -1,4 +1,4 @@
-use crate::tools::{augmented_path_env, configure_no_window, resolve_tool};
+use crate::tools::{augmented_path_env, configure_no_window, cookies_file_path, resolve_tool};
 use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use reqwest::Client;
@@ -230,6 +230,21 @@ fn require_ffmpeg_pair() -> Result<(PathBuf, PathBuf), String> {
     Ok((ffmpeg, ffprobe))
 }
 
+fn append_cookie_args(args: &mut Vec<String>, cookies_from_browser: Option<&str>) {
+    if let Some(choice) = cookies_from_browser.filter(|b| !b.is_empty()) {
+        if choice == "file" {
+            let path = cookies_file_path();
+            if path.is_file() {
+                args.push("--cookies".to_string());
+                args.push(path.to_string_lossy().to_string());
+            }
+        } else {
+            args.push("--cookies-from-browser".to_string());
+            args.push(choice.to_string());
+        }
+    }
+}
+
 async fn run_yt_dlp_json(args: &[String]) -> Result<Value, String> {
     let ytdlp = require_yt_dlp()?;
     let mut cmd = Command::new(&ytdlp);
@@ -267,10 +282,7 @@ pub async fn resolve_dvr_url(raw_url: &str, cookies_from_browser: Option<&str>) 
         "--playlist-items".to_string(),
         "1".to_string(),
     ];
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.is_empty()) {
-        args.push("--cookies-from-browser".to_string());
-        args.push(browser.to_string());
-    }
+    append_cookie_args(&mut args, cookies_from_browser);
     args.push(videos_url);
 
     if let Ok(json) = run_yt_dlp_json(&args).await {
@@ -295,10 +307,7 @@ pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> 
         "--no-warnings".to_string(),
         "--no-playlist".to_string(),
     ];
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.is_empty()) {
-        args.push("--cookies-from-browser".to_string());
-        args.push(browser.to_string());
-    }
+    append_cookie_args(&mut args, cookies_from_browser);
     args.push(effective_url);
 
     let info = run_yt_dlp_json(&args).await?;
@@ -405,10 +414,7 @@ pub async fn extract_browser_stream(
         "--no-warnings".to_string(),
         "--no-playlist".to_string(),
     ];
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.is_empty()) {
-        base_args.push("--cookies-from-browser".to_string());
-        base_args.push(browser.to_string());
-    }
+    append_cookie_args(&mut base_args, cookies_from_browser);
 
     let mut used_live_from_start = false;
     let info = if is_kick_vod {
@@ -541,10 +547,7 @@ where
     if accurate {
         args.push("--force-keyframes-at-cuts".to_string());
     }
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.is_empty()) {
-        args.push("--cookies-from-browser".to_string());
-        args.push(browser.to_string());
-    }
+    append_cookie_args(&mut args, cookies_from_browser);
     args.push(url.to_string());
 
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1039,10 +1042,7 @@ where
     } else {
         dvr_args.push("--no-live-from-start".to_string());
     }
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.is_empty()) {
-        dvr_args.push("--cookies-from-browser".to_string());
-        dvr_args.push(browser.to_string());
-    }
+    append_cookie_args(&mut dvr_args, cookies_from_browser);
     dvr_args.push(effective_url.clone());
 
     let dvr_info = run_yt_dlp_json(&dvr_args).await.map_err(|_| {

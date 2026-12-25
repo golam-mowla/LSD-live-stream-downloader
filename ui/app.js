@@ -77,6 +77,11 @@ const els = {
   ghStatusBox: document.getElementById("gh-status-box"),
   settingsOutdirInput: document.getElementById("settings-outdir-input"),
   saveOutdirBtn: document.getElementById("save-outdir-btn"),
+  cookiesStatusLabel: document.getElementById("cookies-status-label"),
+  cookiesFileInput: document.getElementById("cookies-file-input"),
+  cookiesTextarea: document.getElementById("cookies-textarea"),
+  saveCookiesBtn: document.getElementById("save-cookies-btn"),
+  clearCookiesBtn: document.getElementById("clear-cookies-btn"),
 };
 
 function fmtTime(sec) {
@@ -525,6 +530,7 @@ els.openFolderBtn.onclick = () => invoke("cmd_open_downloads_folder");
 els.openSettingsBtn.onclick = () => {
   els.settingsModal.classList.remove("hidden");
   refreshDeps();
+  refreshCookiesStatus();
 };
 els.closeSettingsBtn.onclick = () => els.settingsModal.classList.add("hidden");
 
@@ -656,6 +662,47 @@ els.checkGhBtn.onclick = async () => {
     els.ghStatusBox.innerHTML = `<span class="status-error">${String(err)}</span>`;
   } finally {
     els.checkGhBtn.disabled = false;
+  }
+};
+
+async function refreshCookiesStatus() {
+  try {
+    const st = await invoke("cmd_get_cookies_status");
+    if (st.has_file) {
+      els.cookiesStatusLabel.innerHTML = `<span class="status-done">Saved (${st.line_count} lines)</span>`;
+    } else {
+      els.cookiesStatusLabel.textContent = "Not set";
+    }
+  } catch (_) {}
+}
+
+els.cookiesFileInput.onchange = async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  els.cookiesTextarea.value = text;
+};
+
+els.saveCookiesBtn.onclick = async () => {
+  const content = els.cookiesTextarea.value.trim();
+  if (!content) { alert("Paste cookies.txt content or import a .txt file first."); return; }
+  try {
+    await invoke("cmd_save_cookies_text", { content });
+    els.cookiesSelect.value = "file";
+    await refreshCookiesStatus();
+  } catch (err) {
+    alert(String(err));
+  }
+};
+
+els.clearCookiesBtn.onclick = async () => {
+  try {
+    await invoke("cmd_clear_cookies_file");
+    els.cookiesTextarea.value = "";
+    if (els.cookiesSelect.value === "file") els.cookiesSelect.value = "";
+    await refreshCookiesStatus();
+  } catch (err) {
+    alert(String(err));
   }
 };
 

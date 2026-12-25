@@ -179,6 +179,7 @@
                 <span>Cookies (FB / IG / X)</span>
                 <select id="cookies-select" class="input">
                   <option value="" selected>None (Public)</option>
+                  <option value="file">Saved cookies.txt</option>
                   <option value="chrome">Chrome</option>
                   <option value="edge">Edge</option>
                   <option value="firefox">Firefox</option>
@@ -266,6 +267,28 @@
             <button id="check-gh-btn" class="btn btn-sm">Check GitHub Update</button>
           </div>
           <div id="gh-status-box" class="muted small">Click "Check GitHub Update" to verify latest release.</div>
+        </div>
+
+        <!-- Cookies Manager (Instagram / Facebook / X) -->
+        <div class="settings-block">
+          <div class="block-head">
+            <div>
+              <div class="block-title">Cookies for Instagram, Facebook &amp; X</div>
+              <div id="cookies-status-label" class="muted small">Not set</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <label class="btn btn-sm" style="cursor:pointer;">
+                Import .txt
+                <input id="cookies-file-input" type="file" accept=".txt" class="hidden" />
+              </label>
+              <button id="clear-cookies-btn" class="btn btn-sm">Clear</button>
+            </div>
+          </div>
+          <textarea id="cookies-textarea" class="input mono" rows="3" placeholder="Paste Netscape cookies.txt content here, or click Import .txt..."></textarea>
+          <div class="block-head">
+            <span class="muted small">Tip: Export <code>cookies.txt</code> via "Get cookies.txt LOCALLY" Chrome/Edge extension, then select <b>Saved cookies.txt</b> in the main panel.</span>
+            <button id="save-cookies-btn" class="btn btn-sm btn-primary">Save Cookies</button>
+          </div>
         </div>
 
         <!-- Output Folder -->

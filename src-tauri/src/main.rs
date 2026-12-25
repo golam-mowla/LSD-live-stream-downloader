@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Notify;
 use tools::{
-    app_data_dir, check_github_update, default_downloads_dir, download_and_launch_github_update,
-    get_dependencies_status, install_or_update_dependency, DependencyStatus, GitHubUpdateInfo,
-    APP_VERSION, GITHUB_REPO,
+    app_data_dir, check_github_update, cookies_file_path, default_downloads_dir,
+    download_and_launch_github_update, get_dependencies_status, install_or_update_dependency,
+    DependencyStatus, GitHubUpdateInfo, APP_VERSION, GITHUB_REPO,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +332,55 @@ async fn cmd_install_dependency(app: AppHandle, id: String) -> Result<(), String
     .await
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CookiesStatus {
+    has_file: bool,
+    path: String,
+    line_count: usize,
+}
+
+#[tauri::command]
+fn cmd_get_cookies_status() -> CookiesStatus {
+    let path = cookies_file_path();
+    if let Ok(content) = fs::read_to_string(&path) {
+        let lines = content.lines().filter(|l| !l.trim().is_empty()).count();
+        CookiesStatus {
+            has_file: lines > 0,
+            path: path.to_string_lossy().to_string(),
+            line_count: lines,
+        }
+    } else {
+        CookiesStatus {
+            has_file: false,
+            path: path.to_string_lossy().to_string(),
+            line_count: 0,
+        }
+    }
+}
+
+#[tauri::command]
+fn cmd_save_cookies_text(content: String) -> Result<CookiesStatus, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Cookies content cannot be empty.".into());
+    }
+    let path = cookies_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Dir error: {e}"))?;
+    }
+    fs::write(&path, format!("{trimmed}\n")).map_err(|e| format!("Failed saving cookies.txt: {e}"))?;
+    Ok(cmd_get_cookies_status())
+}
+
+#[tauri::command]
+fn cmd_clear_cookies_file() -> Result<CookiesStatus, String> {
+    let path = cookies_file_path();
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("Failed removing cookies.txt: {e}"))?;
+    }
+    Ok(cmd_get_cookies_status())
+}
+
 #[tauri::command]
 async fn cmd_check_github_update() -> Result<GitHubUpdateInfo, String> {
     check_github_update().await
@@ -385,6 +434,9 @@ fn main() {
             cmd_open_downloads_folder,
             cmd_get_dependencies,
             cmd_install_dependency,
+            cmd_get_cookies_status,
+            cmd_save_cookies_text,
+            cmd_clear_cookies_file,
             cmd_check_github_update,
             cmd_install_github_update,
         ])

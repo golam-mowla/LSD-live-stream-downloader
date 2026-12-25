@@ -63,6 +63,10 @@ pub fn app_data_dir() -> PathBuf {
         .join("LSD")
 }
 
+pub fn cookies_file_path() -> PathBuf {
+    app_data_dir().join("cookies.txt")
+}
+
 pub fn managed_bin_dir() -> PathBuf {
     app_data_dir().join("bin")
 }
