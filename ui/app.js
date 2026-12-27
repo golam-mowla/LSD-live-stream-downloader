@@ -90,6 +90,10 @@ const els = {
   updateDismissBtn: document.getElementById("update-dismiss-btn"),
 };
 
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
 function fmtTime(sec) {
   const s = Math.max(0, Math.floor(sec));
   const h = Math.floor(s / 3600);
@@ -288,13 +292,23 @@ async function loadDirectStream(url) {
         maxMaxBufferLength: 60,
         startPosition: -1,
         liveSyncDurationCount: 4,
-        liveMaxLatencyDurationCount: 10,
+        // Full DVR: never force a jump back to the live edge after the user seeks back.
+        liveMaxLatencyDurationCount: Infinity,
         fragLoadingMaxRetry: 6,
       });
       hls.loadSource(playableUrl);
       hls.attachMedia(els.hlsVideo);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         els.hlsVideo.play().catch(() => {});
+      });
+      let mediaRecoveries = 0;
+      hls.on(Hls.Events.ERROR, (_evt, err) => {
+        if (!err.fatal) return;
+        if (err.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries++ < 3) {
+          hls.recoverMediaError();
+          return;
+        }
+        els.previewIndicator.textContent = `Playback error (${err.details}). Press Load to retry.`;
       });
       state.hlsInstance = hls;
     } else {
@@ -310,6 +324,8 @@ async function loadStream() {
   const url = els.urlInput.value.trim();
   if (!url) return;
   state.url = url;
+  state.previewEndSec = null;
+  state.isLive = false;
   state.videoId = extractYouTubeId(url);
   els.platformPill.textContent = detectPlatformLabel(url);
   els.loadBtn.disabled = true;
@@ -384,10 +400,10 @@ function renderQueue() {
     div.className = "item-card";
     div.innerHTML = `
       <div class="item-top">
-        <span class="mono"><strong>#${idx + 1}</strong> ${item.start} → ${item.end} (${item.quality})</span>
+        <span class="mono"><strong>#${idx + 1}</strong> ${esc(item.start)} → ${esc(item.end)} (${esc(item.quality)})</span>
         <button class="btn btn-sm">Remove</button>
       </div>
-      <div class="muted">${item.chunk ? "Split: " + item.chunk : "Single clip"}${item.accurate ? " • Frame-accurate" : ""}</div>
+      <div class="muted">${item.chunk ? "Split: " + esc(item.chunk) : "Single clip"}${item.accurate ? " • Frame-accurate" : ""}</div>
     `;
     div.querySelector("button").onclick = () => {
       state.queue.splice(idx, 1);
@@ -421,11 +437,11 @@ async function refreshJobs() {
       div.className = "item-card";
       div.innerHTML = `
         <div class="item-top">
-          <span class="mono"><strong>${rangeLabel}</strong> (${job.item.quality || "720"})</span>
+          <span class="mono"><strong>${esc(rangeLabel)}</strong> (${job.item.quality || "720"})</span>
           <span class="${cls}">${stage} ${pct.toFixed(1)}%</span>
         </div>
         <div class="prog-track"><div class="${fillClass}" style="${pct > 0 || job.status !== "running" ? `width:${pct}%` : ""}"></div></div>
-        <div class="muted mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${job.message.replace(/"/g, "&quot;")}">${job.message}</div>
+        <div class="muted mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(job.message)}">${esc(job.message)}</div>
       `;
       els.jobsList.appendChild(div);
     });
@@ -464,7 +480,7 @@ async function refreshDeps() {
     state.deps = await invoke("cmd_get_dependencies");
     renderDeps();
   } catch (err) {
-    els.depsList.innerHTML = `<div class="status-error small">${String(err)}</div>`;
+    els.depsList.innerHTML = `<div class="status-error small">${esc(err)}</div>`;
   }
 }
 
@@ -481,15 +497,15 @@ function renderDeps() {
     div.innerHTML = `
       <div class="item-top">
         <div>
-          <strong>${dep.name}</strong>
-          <span class="mono ${statusCls}">(${dep.version})</span>
-          <div class="muted small">${dep.description}</div>
+          <strong>${esc(dep.name)}</strong>
+          <span class="mono ${statusCls}">(${esc(dep.version)})</span>
+          <div class="muted small">${esc(dep.description)}</div>
         </div>
         <button class="btn btn-sm" ${isBusy ? "disabled" : ""}>${btnText}</button>
       </div>
       ${isBusy ? `
         <div class="prog-track"><div class="prog-fill" style="width:${prog.percent}%"></div></div>
-        <div class="muted small mono">${prog.detail}</div>
+        <div class="muted small mono">${esc(prog.detail)}</div>
       ` : ""}
     `;
     div.querySelector("button").onclick = async () => {
@@ -643,7 +659,7 @@ els.checkGhBtn.onclick = async () => {
     if (info.update_available && info.asset_url && info.asset_name) {
       els.ghStatusBox.innerHTML = `
         <div class="item-top">
-          <span class="status-done">New release ${info.latest_version} available! (Current: ${info.current_version})</span>
+          <span class="status-done">New release ${esc(info.latest_version)} available! (Current: ${esc(info.current_version)})</span>
           <button id="install-gh-btn" class="btn btn-sm btn-green">Install Update</button>
         </div>
       `;
@@ -654,18 +670,18 @@ els.checkGhBtn.onclick = async () => {
             assetUrl: info.asset_url,
             assetName: info.asset_name,
           });
-          els.ghStatusBox.innerHTML = `<span class="status-done">Installer launched: ${saved}</span>`;
+          els.ghStatusBox.innerHTML = `<span class="status-done">Installer launched: ${esc(saved)}</span>`;
         } catch (err) {
-          els.ghStatusBox.innerHTML = `<span class="status-error">${String(err)}</span>`;
+          els.ghStatusBox.innerHTML = `<span class="status-error">${esc(err)}</span>`;
         }
       };
     } else if (info.update_available) {
-      els.ghStatusBox.innerHTML = `<span class="status-done">Release ${info.latest_version} is available at ${info.release_url}</span>`;
+      els.ghStatusBox.innerHTML = `<span class="status-done">Release ${esc(info.latest_version)} is available at ${esc(info.release_url)}</span>`;
     } else {
-      els.ghStatusBox.innerHTML = `<span class="status-done">Up to date (${info.current_version})</span> — ${info.notes}`;
+      els.ghStatusBox.innerHTML = `<span class="status-done">Up to date (${esc(info.current_version)})</span> — ${esc(info.notes)}`;
     }
   } catch (err) {
-    els.ghStatusBox.innerHTML = `<span class="status-error">${String(err)}</span>`;
+    els.ghStatusBox.innerHTML = `<span class="status-error">${esc(err)}</span>`;
   } finally {
     els.checkGhBtn.disabled = false;
   }
