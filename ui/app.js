@@ -331,8 +331,7 @@ async function loadDirectStream(url) {
       const player = dashjs.MediaPlayer().create();
       player.updateSettings({
         streaming: {
-          buffer: { fastSwitchEnabled: true, bufferTimeDefault: 20, bufferToKeep: 60 },
-          gaps: { jumpGaps: true, jumpLargeGaps: true, enableStallFix: true },
+          buffer: { fastSwitchEnabled: true },
           delay: { liveDelay: 6 },
           // Full DVR: never catch up / snap back to live edge after seeking back.
           liveCatchup: { enabled: false },
@@ -652,6 +651,12 @@ els.hlsVideo.addEventListener("play", () => {
     const t = v.currentTime;
     v.currentTime = t < first || t > last - 2 ? Math.max(first, last - 8) : t + 0.5;
     els.previewIndicator.textContent = "Playback was stuck, moved to an available position.";
+    const nudged = v.currentTime;
+    stallTimer = setTimeout(() => {
+      if (!state.dashInstance || v.paused || v.currentTime > nudged + 0.5) return;
+      v.currentTime = Math.max(first, v.seekable.end(v.seekable.length - 1) - 8);
+      els.previewIndicator.textContent = "That part would not play, jumped to live.";
+    }, 4000);
   }, 4000);
 });
 

@@ -17,12 +17,21 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use url::Url;
 
+/// Where the full Facebook DVR starts, and which edge timestamp the guesses are aligned to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DvrPlan {
+    pub earliest: u64,
+    pub from_last: bool,
+}
+
+pub type DvrCache = Arc<Mutex<HashMap<String, (Instant, Option<DvrPlan>)>>>;
+
 #[derive(Clone)]
 struct ProxyState {
     client: Client,
     port: Arc<AtomicU16>,
     /// Cache: stream key -> (checked_at, verified earliest available segment timestamp)
-    dvr_cache: Arc<Mutex<HashMap<String, (Instant, Option<u64>)>>>,
+    dvr_cache: DvrCache,
 }
 
 #[derive(Deserialize)]
@@ -287,122 +296,85 @@ async fn probe_seg_ok(client: &Client, url: &str) -> bool {
     }
 }
 
-/// Probe the earliest actually-available segment timestamp on Facebook/Meta CDN,
-/// aligned backwards from `first_t` by `avg_d`. Returns `None` if past segments are 404.
-async fn find_verified_earliest_seg(
+/// Check whether the Facebook/Meta CDN still serves old segments.
+/// Segment durations vary slightly, so guesses are aligned to the newest timestamp
+/// (what the downloader uses) first, then to the oldest one in the manifest.
+pub async fn find_verified_earliest_seg(
     client: &Client,
     mpd_url: &str,
     mpd_xml: &str,
-    cache: &Arc<Mutex<HashMap<String, (Instant, Option<u64>)>>>,
-) -> Option<u64> {
+    cache: &DvrCache,
+) -> Option<DvrPlan> {
     if !mpd_xml.contains("FBStartPts=") || !mpd_xml.contains("FBAverageDuration=") {
         return None;
     }
     let cache_key = mpd_url.split('?').next().unwrap_or(mpd_url).to_string();
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, val)) = guard.get(&cache_key) {
-            // Re-check every 2 minutes for streams with sliding retention windows
-            if ts.elapsed() < Duration::from_secs(120) {
+        if let Some((at, val)) = guard.get(&cache_key) {
+            // A failed check is retried sooner than a successful one
+            let ttl = if val.is_some() { 120 } else { 20 };
+            if at.elapsed() < Duration::from_secs(ttl) {
                 return *val;
             }
         }
     }
 
-    let Ok(base) = Url::parse(mpd_url) else {
-        return None;
-    };
+    let base = Url::parse(mpd_url).ok()?;
     let rep_re = Regex::new(r"(?s)<Representation\b[^>]*>(.*?)</Representation>").ok()?;
     let media_re = Regex::new(r#"\bmedia="([^"]*\$Time\$[^"]*)""#).ok()?;
     let start_re = Regex::new(r#"FBStartPts="(\d+)""#).ok()?;
     let dur_re = Regex::new(r#"FBAverageDuration="(\d+)""#).ok()?;
-    let first_s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).ok()?;
+    let s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).ok()?;
 
-    // Pick an audio representation if available (tiny segments, fast probe), else first video
-    let mut picked: Option<(String, u64, u64, u64)> = None;
+    // Prefer the audio representation (tiny segments, fast probe)
+    let mut picked: Option<(String, u64, u64, u64, u64)> = None;
     for caps in rep_re.captures_iter(mpd_xml) {
         let body = &caps[1];
-        let (Some(mm), Some(ms), Some(md), Some(mf)) = (
+        let (Some(mm), Some(ms), Some(md)) = (
             media_re.captures(body),
             start_re.captures(body),
             dur_re.captures(body),
-            first_s_re.captures(body),
         ) else {
             continue;
         };
-        let (Ok(sp), Ok(ad), Ok(ft)) = (
-            ms[1].parse::<u64>(),
-            md[1].parse::<u64>(),
-            mf[1].parse::<u64>(),
-        ) else {
+        let times: Vec<u64> = s_re
+            .captures_iter(body)
+            .filter_map(|c| c[1].parse().ok())
+            .collect();
+        let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
             continue;
         };
-        if ad == 0 || ft <= sp {
+        let (Ok(start), Ok(avg)) = (ms[1].parse::<u64>(), md[1].parse::<u64>()) else {
+            continue;
+        };
+        if avg == 0 || first <= start {
             continue;
         }
-        let media_raw = mm[1].to_string();
-        let is_audio = media_raw.contains(".m4a");
-        picked = Some((media_raw, sp, ad, ft));
+        let media = mm[1].to_string();
+        let is_audio = media.contains(".m4a");
+        picked = Some((media, start, avg, first, last));
         if is_audio {
             break;
         }
     }
+    let (media, start_pts, avg, first_t, last_t) = picked?;
+    let template = resolve_mpd_ref(&base, &media)?;
 
-    let (media_raw, start_pts, avg_d, first_t) = picked?;
-    let total_steps = (first_t - start_pts) / avg_d;
-    if total_steps == 0 {
-        return None;
-    }
-
-    let make_url = |t: u64| -> Option<String> {
-        let resolved = resolve_mpd_ref(&base, &media_raw)?;
-        Some(resolved.replace("$Time$", &t.to_string()))
-    };
-
-    // Always align backward from `first_t` so timestamps stay in phase with the live edge!
-    let t_at_step = |back_steps: u64| -> u64 { first_t - back_steps * avg_d };
-
-    // Quick check: if even `start_pts` aligned step works, verify 1/2 midpoint too
-    let earliest_aligned = t_at_step(total_steps);
-    let mid_aligned = t_at_step(total_steps / 2);
-    let result = if let (Some(u_start), Some(u_mid)) = (make_url(earliest_aligned), make_url(mid_aligned)) {
-        if probe_seg_ok(client, &u_start).await && probe_seg_ok(client, &u_mid).await {
-            Some(earliest_aligned)
-        } else {
-            // Binary search largest back_steps in [0, total_steps] that returns HTTP 200
-            let mut lo: u64 = 0;
-            let mut hi: u64 = total_steps;
-            let mut best: u64 = 0;
-            for _ in 0..12 {
-                if lo > hi {
-                    break;
-                }
-                let mid = lo + (hi - lo) / 2;
-                if mid == 0 {
-                    lo = 1;
-                    continue;
-                }
-                if let Some(u) = make_url(t_at_step(mid)) {
-                    if probe_seg_ok(client, &u).await {
-                        best = mid;
-                        lo = mid + 1;
-                    } else if mid > 0 {
-                        hi = mid - 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+    let mut result = None;
+    'search: for (anchor, from_last) in [(last_t, true), (first_t, false)] {
+        let steps = anchor.saturating_sub(start_pts) / avg;
+        // Full history first, then progressively shorter windows
+        for back in [steps, steps.saturating_sub(5), steps / 2, 60.min(steps)] {
+            if back < 10 {
+                continue;
             }
-            if best >= 10 {
-                Some(t_at_step(best))
-            } else {
-                None
+            let t = anchor - back * avg;
+            if probe_seg_ok(client, &template.replace("$Time$", &t.to_string())).await {
+                result = Some(DvrPlan { earliest: t, from_last });
+                break 'search;
             }
         }
-    } else {
-        None
-    };
+    }
 
     if let Ok(mut guard) = cache.lock() {
         guard.insert(cache_key, (Instant::now(), result));
@@ -410,8 +382,8 @@ async fn find_verified_earliest_seg(
     result
 }
 
-pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str, verified_earliest_t: Option<u64>) -> String {
-    let Some(earliest_t) = verified_earliest_t else {
+pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str, plan: Option<DvrPlan>) -> String {
+    let Some(plan) = plan else {
         return mpd_xml.to_string();
     };
     if !mpd_xml.contains("FBStartPts=") || !mpd_xml.contains("FBAverageDuration=") {
@@ -420,37 +392,36 @@ pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str, verified_earliest_t: Option<u6
     let tl_re = Regex::new(r"(?s)<SegmentTimeline([^>]*)>(.*?)</SegmentTimeline>")
         .expect("valid regex");
     let dur_re = Regex::new(r#"FBAverageDuration="(\d+)""#).expect("valid regex");
-    let first_s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).expect("valid regex");
+    let s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).expect("valid regex");
     let ts_depth_re = Regex::new(r#"timeShiftBufferDepth="PT[^"]+""#).expect("valid regex");
 
     let mut max_secs: u64 = 0;
     let expanded = tl_re.replace_all(mpd_xml, |caps: &regex::Captures| {
         let attrs = &caps[1];
         let body = &caps[2];
-        let (Some(md), Some(mf)) = (dur_re.captures(attrs), first_s_re.captures(body)) else {
+        let times: Vec<u64> = s_re
+            .captures_iter(body)
+            .filter_map(|c| c[1].parse().ok())
+            .collect();
+        let avg = dur_re.captures(attrs).and_then(|c| c[1].parse::<u64>().ok());
+        let (Some(avg), Some(&first_t), Some(&last_t)) = (avg, times.first(), times.last()) else {
             return caps[0].to_string();
         };
-        let (Ok(avg_d), Ok(first_t)) = (md[1].parse::<u64>(), mf[1].parse::<u64>()) else {
-            return caps[0].to_string();
-        };
-        if avg_d == 0 || first_t <= earliest_t {
+        if avg == 0 || first_t <= plan.earliest {
             return caps[0].to_string();
         }
-        // Align strictly backward from first_t so every synthetic segment matches real live-edge phase
-        let count = (first_t - earliest_t) / avg_d;
+        let anchor = if plan.from_last { last_t } else { first_t };
+        let start = anchor - (anchor.saturating_sub(plan.earliest) / avg) * avg;
+        // Rounded, so a near-duplicate of the first real segment is not added
+        let count = (first_t.saturating_sub(start) + avg / 2) / avg;
         if count == 0 {
             return caps[0].to_string();
         }
-        let aligned_start = first_t - count * avg_d;
-        let secs = (count * avg_d + 60_000) / 1000;
-        if secs > max_secs {
-            max_secs = secs;
-        }
-        let prefix = format!(
-            "\n            <S t=\"{aligned_start}\" d=\"{avg_d}\" r=\"{}\"/>",
+        max_secs = max_secs.max((count * avg + 60_000) / 1000);
+        format!(
+            "<SegmentTimeline{attrs}>\n            <S t=\"{start}\" d=\"{avg}\" r=\"{}\"/>{body}</SegmentTimeline>",
             count - 1
-        );
-        format!("<SegmentTimeline{attrs}>{prefix}{body}</SegmentTimeline>")
+        )
     });
 
     if max_secs > 20 {
@@ -467,9 +438,9 @@ pub fn rewrite_mpd_for_proxy(
     mpd_xml: &str,
     mpd_url: &str,
     proxy_port: u16,
-    verified_earliest_t: Option<u64>,
+    plan: Option<DvrPlan>,
 ) -> String {
-    let mpd_xml = expand_fb_dash_dvr_timeline(mpd_xml, verified_earliest_t);
+    let mpd_xml = expand_fb_dash_dvr_timeline(mpd_xml, plan);
     let Ok(base) = Url::parse(mpd_url) else {
         return mpd_xml;
     };
@@ -654,4 +625,17 @@ pub async fn start_local_server() -> Result<u16, String> {
         let _ = axum::serve(listener, app).await;
     });
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_aligns_to_newest_segment() {
+        let xml = r#"<MPD timeShiftBufferDepth="PT20S"><SegmentTimeline FBAverageDuration="2000" FBStartPts="1000"><S t="101007" d="2003"/><S t="103000" d="2000"/></SegmentTimeline></MPD>"#;
+        let out = expand_fb_dash_dvr_timeline(xml, Some(DvrPlan { earliest: 1000, from_last: true }));
+        assert!(out.contains(r#"<S t="1000" d="2000" r="49"/>"#), "{out}");
+        assert!(out.contains("PT86400S"));
+    }
 }

@@ -364,25 +364,6 @@ fn parse_iso_duration_secs(raw: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + s)
 }
 
-async fn fb_seg_exists(client: &Client, url: &str) -> bool {
-    fb_seg_request(client.head(url)).await
-        || fb_seg_request(client.get(url).header(reqwest::header::RANGE, "bytes=0-0")).await
-}
-
-async fn fb_seg_request(req: reqwest::RequestBuilder) -> bool {
-    match req
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-        .header(reqwest::header::ORIGIN, "https://www.facebook.com")
-        .header(reqwest::header::REFERER, "https://www.facebook.com/")
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-    {
-        Ok(r) => r.status().is_success(),
-        Err(_) => false,
-    }
-}
-
 async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
@@ -402,37 +383,14 @@ async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
         return Some((false, true));
     }
     // Facebook/Meta Live MPDs hide past segments behind timeShiftBufferDepth="PT20S".
-    // Only claim Full DVR when the CDN actually serves a segment >2 minutes in the past!
-    if xml.contains("FBStartPts=") && xml.contains("FBAverageDuration=") {
-        if let (Ok(base), Ok(media_re), Ok(dur_re), Ok(s_re)) = (
-            Url::parse(mpd_url),
-            Regex::new(r#"\bmedia="([^"]*\$Time\$[^"]*)""#),
-            Regex::new(r#"FBAverageDuration="(\d+)""#),
-            Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#),
-        ) {
-            if let (Some(mm), Some(md), Some(ms)) = (
-                media_re.captures(&xml),
-                dur_re.captures(&xml),
-                s_re.captures(&xml),
-            ) {
-                if let (Ok(avg_d), Ok(first_t)) = (md[1].parse::<u64>(), ms[1].parse::<u64>()) {
-                    let back_steps = 60u64; // ~2 min back
-                    let start_pts = Regex::new(r#"FBStartPts="(\d+)""#)
-                        .ok()
-                        .and_then(|re| re.captures(&xml).and_then(|c| c[1].parse::<u64>().ok()))
-                        .unwrap_or(0);
-                    let available = if avg_d > 0 { first_t.saturating_sub(start_pts) / avg_d } else { 0 };
-                    let back_steps = back_steps.min(available);
-                    if back_steps > 0 {
-                        let probe_t = first_t - back_steps * avg_d;
-                        let raw = mm[1].replace("&amp;", "&").replace("$Time$", "__LSD_T__");
-                        if let Ok(u) = base.join(&raw) {
-                            let probe_url = u.to_string().replace("__LSD_T__", &probe_t.to_string());
-                            return Some((true, fb_seg_exists(&client, &probe_url).await));
-                        }
-                    }
-                }
-            }
+    // Claim Full DVR only when the CDN really serves old segments (same check as the player).
+    if xml.contains("FBStartPts=") {
+        let cache = crate::proxy_server::DvrCache::default();
+        if crate::proxy_server::find_verified_earliest_seg(&client, mpd_url, &xml, &cache)
+            .await
+            .is_some()
+        {
+            return Some((true, true));
         }
     }
     let ts_re = Regex::new(r#"timeShiftBufferDepth="([^"]+)""#).ok()?;
