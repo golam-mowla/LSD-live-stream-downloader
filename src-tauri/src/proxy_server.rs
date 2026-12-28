@@ -8,10 +8,12 @@ use axum::{
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU16, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -19,6 +21,8 @@ use url::Url;
 struct ProxyState {
     client: Client,
     port: Arc<AtomicU16>,
+    /// Cache: stream key -> (checked_at, verified earliest available segment timestamp)
+    dvr_cache: Arc<Mutex<HashMap<String, (Instant, Option<u64>)>>>,
 }
 
 #[derive(Deserialize)]
@@ -270,13 +274,151 @@ fn rewrite_mpd_url_to_proxy(abs_url: &str, proxy_port: u16) -> Option<String> {
     Some(rewritten.replace('&', "&amp;"))
 }
 
-pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str) -> String {
+async fn probe_seg_ok(client: &Client, url: &str) -> bool {
+    let mut req = client.head(url).header(header::USER_AGENT, "Mozilla/5.0");
+    if is_fb_cdn_url(url) {
+        req = req
+            .header(header::ORIGIN, "https://www.facebook.com")
+            .header(header::REFERER, "https://www.facebook.com/");
+    }
+    match req.timeout(Duration::from_secs(4)).send().await {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// Probe the earliest actually-available segment timestamp on Facebook/Meta CDN,
+/// aligned backwards from `first_t` by `avg_d`. Returns `None` if past segments are 404.
+async fn find_verified_earliest_seg(
+    client: &Client,
+    mpd_url: &str,
+    mpd_xml: &str,
+    cache: &Arc<Mutex<HashMap<String, (Instant, Option<u64>)>>>,
+) -> Option<u64> {
+    if !mpd_xml.contains("FBStartPts=") || !mpd_xml.contains("FBAverageDuration=") {
+        return None;
+    }
+    let cache_key = mpd_url.split('?').next().unwrap_or(mpd_url).to_string();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, val)) = guard.get(&cache_key) {
+            // Re-check every 2 minutes for streams with sliding retention windows
+            if ts.elapsed() < Duration::from_secs(120) {
+                return *val;
+            }
+        }
+    }
+
+    let Ok(base) = Url::parse(mpd_url) else {
+        return None;
+    };
+    let rep_re = Regex::new(r"(?s)<Representation\b[^>]*>(.*?)</Representation>").ok()?;
+    let media_re = Regex::new(r#"\bmedia="([^"]*\$Time\$[^"]*)""#).ok()?;
+    let start_re = Regex::new(r#"FBStartPts="(\d+)""#).ok()?;
+    let dur_re = Regex::new(r#"FBAverageDuration="(\d+)""#).ok()?;
+    let first_s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).ok()?;
+
+    // Pick an audio representation if available (tiny segments, fast probe), else first video
+    let mut picked: Option<(String, u64, u64, u64)> = None;
+    for caps in rep_re.captures_iter(mpd_xml) {
+        let body = &caps[1];
+        let (Some(mm), Some(ms), Some(md), Some(mf)) = (
+            media_re.captures(body),
+            start_re.captures(body),
+            dur_re.captures(body),
+            first_s_re.captures(body),
+        ) else {
+            continue;
+        };
+        let (Ok(sp), Ok(ad), Ok(ft)) = (
+            ms[1].parse::<u64>(),
+            md[1].parse::<u64>(),
+            mf[1].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if ad == 0 || ft <= sp {
+            continue;
+        }
+        let media_raw = mm[1].to_string();
+        let is_audio = media_raw.contains(".m4a");
+        picked = Some((media_raw, sp, ad, ft));
+        if is_audio {
+            break;
+        }
+    }
+
+    let (media_raw, start_pts, avg_d, first_t) = picked?;
+    let total_steps = (first_t - start_pts) / avg_d;
+    if total_steps == 0 {
+        return None;
+    }
+
+    let make_url = |t: u64| -> Option<String> {
+        let resolved = resolve_mpd_ref(&base, &media_raw)?;
+        Some(resolved.replace("$Time$", &t.to_string()))
+    };
+
+    // Always align backward from `first_t` so timestamps stay in phase with the live edge!
+    let t_at_step = |back_steps: u64| -> u64 { first_t - back_steps * avg_d };
+
+    // Quick check: if even `start_pts` aligned step works, verify 1/2 midpoint too
+    let earliest_aligned = t_at_step(total_steps);
+    let mid_aligned = t_at_step(total_steps / 2);
+    let result = if let (Some(u_start), Some(u_mid)) = (make_url(earliest_aligned), make_url(mid_aligned)) {
+        if probe_seg_ok(client, &u_start).await && probe_seg_ok(client, &u_mid).await {
+            Some(earliest_aligned)
+        } else {
+            // Binary search largest back_steps in [0, total_steps] that returns HTTP 200
+            let mut lo: u64 = 0;
+            let mut hi: u64 = total_steps;
+            let mut best: u64 = 0;
+            for _ in 0..12 {
+                if lo > hi {
+                    break;
+                }
+                let mid = lo + (hi - lo) / 2;
+                if mid == 0 {
+                    lo = 1;
+                    continue;
+                }
+                if let Some(u) = make_url(t_at_step(mid)) {
+                    if probe_seg_ok(client, &u).await {
+                        best = mid;
+                        lo = mid + 1;
+                    } else if mid > 0 {
+                        hi = mid - 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if best >= 10 {
+                Some(t_at_step(best))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, (Instant::now(), result));
+    }
+    result
+}
+
+pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str, verified_earliest_t: Option<u64>) -> String {
+    let Some(earliest_t) = verified_earliest_t else {
+        return mpd_xml.to_string();
+    };
     if !mpd_xml.contains("FBStartPts=") || !mpd_xml.contains("FBAverageDuration=") {
         return mpd_xml.to_string();
     }
     let tl_re = Regex::new(r"(?s)<SegmentTimeline([^>]*)>(.*?)</SegmentTimeline>")
         .expect("valid regex");
-    let start_re = Regex::new(r#"FBStartPts="(\d+)""#).expect("valid regex");
     let dur_re = Regex::new(r#"FBAverageDuration="(\d+)""#).expect("valid regex");
     let first_s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).expect("valid regex");
     let ts_depth_re = Regex::new(r#"timeShiftBufferDepth="PT[^"]+""#).expect("valid regex");
@@ -285,43 +427,29 @@ pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str) -> String {
     let expanded = tl_re.replace_all(mpd_xml, |caps: &regex::Captures| {
         let attrs = &caps[1];
         let body = &caps[2];
-        let (Some(ms), Some(md), Some(mf)) = (
-            start_re.captures(attrs),
-            dur_re.captures(attrs),
-            first_s_re.captures(body),
-        ) else {
+        let (Some(md), Some(mf)) = (dur_re.captures(attrs), first_s_re.captures(body)) else {
             return caps[0].to_string();
         };
-        let (Ok(start_pts), Ok(avg_d), Ok(first_t)) = (
-            ms[1].parse::<u64>(),
-            md[1].parse::<u64>(),
-            mf[1].parse::<u64>(),
-        ) else {
+        let (Ok(avg_d), Ok(first_t)) = (md[1].parse::<u64>(), mf[1].parse::<u64>()) else {
             return caps[0].to_string();
         };
-        if avg_d == 0 || first_t <= start_pts {
+        if avg_d == 0 || first_t <= earliest_t {
             return caps[0].to_string();
         }
-        let diff = first_t - start_pts;
-        let count = diff / avg_d;
-        let rem = diff % avg_d;
-        let secs = (diff + 60_000) / 1000;
+        // Align strictly backward from first_t so every synthetic segment matches real live-edge phase
+        let count = (first_t - earliest_t) / avg_d;
+        if count == 0 {
+            return caps[0].to_string();
+        }
+        let aligned_start = first_t - count * avg_d;
+        let secs = (count * avg_d + 60_000) / 1000;
         if secs > max_secs {
             max_secs = secs;
         }
-        let mut prefix = String::new();
-        if count > 0 {
-            prefix.push_str(&format!(
-                "\n            <S t=\"{start_pts}\" d=\"{avg_d}\" r=\"{}\"/>",
-                count - 1
-            ));
-        }
-        if rem > 0 {
-            prefix.push_str(&format!(
-                "\n            <S t=\"{}\" d=\"{rem}\"/>",
-                start_pts + count * avg_d
-            ));
-        }
+        let prefix = format!(
+            "\n            <S t=\"{aligned_start}\" d=\"{avg_d}\" r=\"{}\"/>",
+            count - 1
+        );
         format!("<SegmentTimeline{attrs}>{prefix}{body}</SegmentTimeline>")
     });
 
@@ -335,8 +463,13 @@ pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str) -> String {
     }
 }
 
-pub fn rewrite_mpd_for_proxy(mpd_xml: &str, mpd_url: &str, proxy_port: u16) -> String {
-    let mpd_xml = expand_fb_dash_dvr_timeline(mpd_xml);
+pub fn rewrite_mpd_for_proxy(
+    mpd_xml: &str,
+    mpd_url: &str,
+    proxy_port: u16,
+    verified_earliest_t: Option<u64>,
+) -> String {
+    let mpd_xml = expand_fb_dash_dvr_timeline(mpd_xml, verified_earliest_t);
     let Ok(base) = Url::parse(mpd_url) else {
         return mpd_xml;
     };
@@ -409,7 +542,8 @@ async fn handle_mpd_proxy(
 
     let port = state.port.load(Ordering::Relaxed);
     let xml = String::from_utf8_lossy(&bytes);
-    let rewritten = rewrite_mpd_for_proxy(&xml, &final_url, port);
+    let earliest_t = find_verified_earliest_seg(&state.client, &final_url, &xml, &state.dvr_cache).await;
+    let rewritten = rewrite_mpd_for_proxy(&xml, &final_url, port, earliest_t);
 
     (
         StatusCode::OK,
@@ -497,6 +631,7 @@ pub async fn start_local_server() -> Result<u16, String> {
     let state = Arc::new(ProxyState {
         client,
         port: port_cell.clone(),
+        dvr_cache: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let app = Router::new()

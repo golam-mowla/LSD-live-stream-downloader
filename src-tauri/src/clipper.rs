@@ -356,6 +356,21 @@ fn parse_iso_duration_secs(raw: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + s)
 }
 
+async fn fb_seg_exists(client: &Client, url: &str) -> bool {
+    match client
+        .head(url)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .header(reqwest::header::ORIGIN, "https://www.facebook.com")
+        .header(reqwest::header::REFERER, "https://www.facebook.com/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
 async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
@@ -374,11 +389,33 @@ async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
     if !is_dynamic {
         return Some((false, true));
     }
-    // Facebook/Meta Live MPDs hide past segments behind timeShiftBufferDepth="PT20S",
-    // even though the CDN serves every 2s segment starting at FBStartPts.
-    let has_fb_full_dvr = xml.contains("FBStartPts=") && xml.contains("FBAverageDuration=");
-    if has_fb_full_dvr {
-        return Some((true, true));
+    // Facebook/Meta Live MPDs hide past segments behind timeShiftBufferDepth="PT20S".
+    // Only claim Full DVR when the CDN actually serves a segment >2 minutes in the past!
+    if xml.contains("FBStartPts=") && xml.contains("FBAverageDuration=") {
+        if let (Ok(base), Ok(media_re), Ok(dur_re), Ok(s_re)) = (
+            Url::parse(mpd_url),
+            Regex::new(r#"\bmedia="([^"]*\$Time\$[^"]*)""#),
+            Regex::new(r#"FBAverageDuration="(\d+)""#),
+            Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#),
+        ) {
+            if let (Some(mm), Some(md), Some(ms)) = (
+                media_re.captures(&xml),
+                dur_re.captures(&xml),
+                s_re.captures(&xml),
+            ) {
+                if let (Ok(avg_d), Ok(first_t)) = (md[1].parse::<u64>(), ms[1].parse::<u64>()) {
+                    let back_steps = 60u64; // ~2 min back
+                    if avg_d > 0 && first_t > back_steps * avg_d {
+                        let probe_t = first_t - back_steps * avg_d;
+                        let raw = mm[1].replace("&amp;", "&").replace("$Time$", "__LSD_T__");
+                        if let Ok(u) = base.join(&raw) {
+                            let probe_url = u.to_string().replace("__LSD_T__", &probe_t.to_string());
+                            return Some((true, fb_seg_exists(&client, &probe_url).await));
+                        }
+                    }
+                }
+            }
+        }
     }
     let ts_re = Regex::new(r#"timeShiftBufferDepth="([^"]+)""#).ok()?;
     let dvr_secs = ts_re
@@ -578,7 +615,7 @@ pub async fn extract_browser_stream(
     let is_kick_ch = is_kick_channel_url(raw_url).is_some();
     let mut has_dvr = (!is_live) || is_kick_vod || (used_live_from_start && !is_kick_ch);
 
-    if is_dash && is_facebook_url(raw_url) {
+    if is_dash && (is_facebook_url(raw_url) || is_instagram_url(raw_url)) {
         if let Some((dash_live, dash_has_dvr)) = inspect_dash_live_status(&stream_url).await {
             is_live = dash_live;
             has_dvr = if is_live { dash_has_dvr } else { true };
@@ -1108,7 +1145,7 @@ where
     let rep_re = Regex::new(r"(?s)<Representation\b([^>]*)>(.*?)</Representation>")
         .expect("valid regex");
     let attr_val = |hay: &str, key: &str| -> Option<String> {
-        let pat = format!(r#"{key}="([^"]+)""#);
+        let pat = format!(r#"\b{key}="([^"]+)""#);
         let re = Regex::new(&pat).ok()?;
         Some(
             re.captures(hay)?[1]
@@ -1227,18 +1264,21 @@ where
     for (idx, (rep, ext)) in selected.into_iter().enumerate() {
         let start_pts = rep.start_pts as f64;
         let avg_d = rep.avg_d as f64;
-        let req_start_t = ((start_sec - 2.0).max(0.0) * rep.timescale).max(start_pts);
+        let last_t = rep.last_t;
+        // Align strictly backward from last_t so timestamps match real live-edge phase
+        let max_steps = last_t.saturating_sub(rep.start_pts) / rep.avg_d;
+        let aligned_start = last_t - max_steps * rep.avg_d;
+        let req_start_t = ((start_sec - 2.0).max(0.0) * rep.timescale).max(aligned_start as f64);
         let req_end_t = (end_sec + 4.0) * rep.timescale;
-        let first_idx = ((req_start_t - start_pts) / avg_d).floor().max(0.0) as u64;
-        let max_idx = rep.last_t.saturating_sub(rep.start_pts) / rep.avg_d;
-        let last_idx = (((req_end_t - start_pts) / avg_d).ceil().max(0.0) as u64).min(max_idx);
+        let first_idx = ((req_start_t - aligned_start as f64) / avg_d).floor().max(0.0) as u64;
+        let last_idx = (((req_end_t - aligned_start as f64) / avg_d).ceil().max(0.0) as u64).min(max_steps);
         let mut ts_list = Vec::new();
         let mut i = first_idx;
         while i <= last_idx {
-            ts_list.push(rep.start_pts + i * rep.avg_d);
+            ts_list.push(aligned_start + i * rep.avg_d);
             i += 1;
         }
-        if ts_list.is_empty() {
+        if ts_list.is_empty() || start_pts > last_t as f64 {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err("Requested timestamps are outside the available Facebook Live range.".to_string());
         }
@@ -1295,12 +1335,26 @@ where
         let mut file = tokio::fs::File::create(out_path)
             .await
             .map_err(|e| format!("Create temp stream error: {e}"))?;
-        for res in chunks {
-            let (_, data) = match res {
-                Ok(v) => v,
+        let total_in_track = chunks.len();
+        let mut ok_media_count = 0usize;
+        let mut missing_count = 0usize;
+        for (idx_pos, res) in chunks.into_iter().enumerate() {
+            let data = match res {
+                Ok((_, v)) => {
+                    if idx_pos > 0 {
+                        ok_media_count += 1;
+                    }
+                    v
+                }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err(e);
+                    // Always fail if the init segment (index 0) fails
+                    if idx_pos == 0 {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Err(e);
+                    }
+                    missing_count += 1;
+                    // Tolerate isolated 404 gaps on Facebook/Meta live CDN
+                    continue;
                 }
             };
             file.write_all(&data)
@@ -1322,18 +1376,17 @@ where
                 ),
             });
         }
+        if ok_media_count == 0 || (total_in_track > 4 && missing_count * 5 > total_in_track) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("Requested timestamps are not retained by Facebook's CDN for this live stream. Try a more recent timestamp or use 'Record 3 min From Now'.".to_string());
+        }
         file.flush().await.ok();
         stream_paths.push(out_path.clone());
     }
 
     let first_t = tracks[0].1[0] as f64 / tracks[0].0.timescale;
-    let file_start = probe_media_start_time(&stream_paths[0]).await.unwrap_or(first_t);
-    let offset_from_slice = (start_sec - first_t).max(0.0);
-    let trim_ss = if file_start > 5.0 && (file_start - first_t).abs() < 30.0 {
-        file_start + offset_from_slice
-    } else {
-        offset_from_slice
-    };
+    // ffmpeg -ss before -i is relative to the downloaded fMP4 slice start (0s), not the live PTS.
+    let trim_ss = (start_sec - first_t).max(0.0);
 
     let out_ext = if audio_only { "m4a" } else { "mp4" };
     let final_path = final_output.with_extension(out_ext);
@@ -1449,8 +1502,8 @@ where
         );
     }
 
-    // Facebook Live MPD full-DVR slice downloader (leaves YT/Kick/Twitch untouched).
-    if is_facebook_url(raw_url) {
+    // Facebook/Instagram Live MPD full-DVR slice downloader (leaves YT/Kick/Twitch untouched).
+    if is_facebook_url(raw_url) || is_instagram_url(raw_url) {
         let mut fb_args = vec![
             "-J".to_string(),
             "--no-warnings".to_string(),

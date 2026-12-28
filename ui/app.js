@@ -335,11 +335,17 @@ async function loadDirectStream(url) {
           delay: { liveDelay: 6 },
           // Full DVR: never catch up / snap back to live edge after seeking back.
           liveCatchup: { enabled: false },
+          retryAttempts: { MPD: 3, MediaSegment: 3, InitializationSegment: 3 },
         },
       });
       player.initialize(els.hlsVideo, playableUrl, true);
       player.on(dashjs.MediaPlayer.events.ERROR, (ev) => {
         const msg = ev && ev.error && ev.error.message ? ev.error.message : "DASH playback error";
+        // Ignore transient per-segment 404 message when scrubbing past unavailable edge
+        if (String(msg).includes("is not available")) {
+          els.previewIndicator.textContent = "This timestamp is not kept on Facebook/Meta CDN — scrub closer to live.";
+          return;
+        }
         els.previewIndicator.textContent = `Playback error (${msg}). Press Load to retry.`;
       });
       state.dashInstance = player;
