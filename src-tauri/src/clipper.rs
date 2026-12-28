@@ -160,6 +160,14 @@ pub fn sanitize_filename(name: &str, max_len: usize) -> String {
     fallback.chars().take(max_len).collect()
 }
 
+/// Append an extension without treating dots inside the title as one.
+fn with_media_ext(path: &Path, ext: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
+}
+
 pub fn fmt_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return "0 MB".to_string();
@@ -357,8 +365,12 @@ fn parse_iso_duration_secs(raw: &str) -> Option<f64> {
 }
 
 async fn fb_seg_exists(client: &Client, url: &str) -> bool {
-    match client
-        .head(url)
+    fb_seg_request(client.head(url)).await
+        || fb_seg_request(client.get(url).header(reqwest::header::RANGE, "bytes=0-0")).await
+}
+
+async fn fb_seg_request(req: reqwest::RequestBuilder) -> bool {
+    match req
         .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
         .header(reqwest::header::ORIGIN, "https://www.facebook.com")
         .header(reqwest::header::REFERER, "https://www.facebook.com/")
@@ -405,7 +417,13 @@ async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
             ) {
                 if let (Ok(avg_d), Ok(first_t)) = (md[1].parse::<u64>(), ms[1].parse::<u64>()) {
                     let back_steps = 60u64; // ~2 min back
-                    if avg_d > 0 && first_t > back_steps * avg_d {
+                    let start_pts = Regex::new(r#"FBStartPts="(\d+)""#)
+                        .ok()
+                        .and_then(|re| re.captures(&xml).and_then(|c| c[1].parse::<u64>().ok()))
+                        .unwrap_or(0);
+                    let available = if avg_d > 0 { first_t.saturating_sub(start_pts) / avg_d } else { 0 };
+                    let back_steps = back_steps.min(available);
+                    if back_steps > 0 {
                         let probe_t = first_t - back_steps * avg_d;
                         let raw = mm[1].replace("&amp;", "&").replace("$Time$", "__LSD_T__");
                         if let Ok(u) = base.join(&raw) {
@@ -450,7 +468,7 @@ pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> 
     let duration = info.get("duration").and_then(|v| v.as_f64());
 
     // Facebook live MPD streams often return is_live=null and duration=null from yt-dlp.
-    if !is_live && duration.is_none() && is_facebook_url(raw_url) {
+    if !is_live && is_facebook_url(raw_url) {
         if let Some((u, is_hls)) = pick_playable_stream(&info) {
             if !is_hls && is_dash_url(&u) {
                 if let Some((dash_live, _)) = inspect_dash_live_status(&u).await {
@@ -1389,7 +1407,7 @@ where
     let trim_ss = (start_sec - first_t).max(0.0);
 
     let out_ext = if audio_only { "m4a" } else { "mp4" };
-    let final_path = final_output.with_extension(out_ext);
+    let final_path = with_media_ext(final_output, out_ext);
     let trim_res = merge_and_trim_ffmpeg(
         &stream_paths,
         &final_path,
@@ -1402,6 +1420,114 @@ where
     .await;
     let _ = fs::remove_dir_all(&tmp_dir);
     trim_res
+}
+
+async fn download_full_then_trim<F>(
+    url: &str,
+    duration: Option<f64>,
+    start_sec: f64,
+    end_sec: f64,
+    final_output: &Path,
+    quality: &str,
+    accurate: bool,
+    cookies_from_browser: Option<&str>,
+    on_progress: &F,
+) -> Result<(), String>
+where
+    F: Fn(ClipProgress) + Send + Sync,
+{
+    if duration.is_some_and(|d| d > 0.0 && start_sec >= d) {
+        return Err("Start time is past the end of this video.".to_string());
+    }
+    let ytdlp = require_yt_dlp()?;
+    let _ = require_ffmpeg_pair()?;
+    let audio_only = quality.trim().eq_ignore_ascii_case("audio");
+    let tmp_dir = std::env::temp_dir().join(format!("lsd_full_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Temp dir error: {e}"))?;
+
+    let mut args = vec![
+        "--no-playlist".to_string(),
+        "--newline".to_string(),
+        "--no-live-from-start".to_string(),
+        "-f".to_string(),
+        build_format_selector(quality)?,
+        "-o".to_string(),
+        tmp_dir.join("full.%(ext)s").to_string_lossy().to_string(),
+        "--concurrent-fragments".to_string(),
+        "4".to_string(),
+    ];
+    if !audio_only {
+        args.push("--merge-output-format".to_string());
+        args.push("mp4".to_string());
+    }
+    append_cookie_args(&mut args, cookies_from_browser);
+    args.push(url.to_string());
+
+    let mut cmd = Command::new(&ytdlp);
+    cmd.env("PATH", augmented_path_env())
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Failed launching yt-dlp: {e}"))?;
+
+    let stderr = child.stderr.take();
+    let err_task = tokio::spawn(async move {
+        let mut s = String::new();
+        if let Some(se) = stderr {
+            let mut r = BufReader::new(se).lines();
+            while let Ok(Some(l)) = r.next_line().await {
+                s.push_str(&l);
+                s.push('\n');
+            }
+        }
+        s
+    });
+
+    if let Some(so) = child.stdout.take() {
+        let pct_re = Regex::new(r"^\[download\]\s+(\d+(?:\.\d+)?)%").expect("valid regex");
+        let mut reader = BufReader::new(so).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if let Some(p) = pct_re.captures(&line).and_then(|c| c[1].parse::<f64>().ok()) {
+                on_progress(ClipProgress {
+                    stage: "downloading".to_string(),
+                    percent: (p * 0.85 * 10.0).round() / 10.0,
+                    detail: format!("Downloading source, then cutting • {}", line.trim_start_matches("[download]").trim()),
+                });
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| format!("yt-dlp wait error: {e}"))?;
+    let err_text = err_task.await.unwrap_or_default();
+    // Largest finished file = merged output
+    let source = fs::read_dir(&tmp_dir).ok().and_then(|rd| {
+        rd.filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x != "part" && x != "ytdl"))
+            .max_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+    });
+    let source = match source {
+        Some(p) if status.success() => p,
+        _ => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("Source download failed: {}", err_text.trim()));
+        }
+    };
+
+    let final_path = with_media_ext(final_output, if audio_only { "m4a" } else { "mp4" });
+    let res = merge_and_trim_ffmpeg(
+        &[source],
+        &final_path,
+        start_sec,
+        end_sec - start_sec,
+        accurate,
+        audio_only,
+        on_progress,
+    )
+    .await;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 fn selected_protocols(info: &Value) -> Vec<String> {
@@ -1472,6 +1598,59 @@ where
         .await;
     }
 
+    // Facebook/Instagram: yt-dlp --download-sections is unreliable here (it can save the
+    // whole video), and the live flag from yt-dlp can be wrong. Decide from the MPD itself.
+    if is_facebook_url(raw_url) || is_instagram_url(raw_url) {
+        let mut fb_args = vec![
+            "-J".to_string(),
+            "--no-warnings".to_string(),
+            "--no-playlist".to_string(),
+            "--no-live-from-start".to_string(),
+        ];
+        append_cookie_args(&mut fb_args, cookies_from_browser);
+        fb_args.push(raw_url.to_string());
+        let has_cookies = has_selected_cookies(cookies_from_browser);
+        let fb_info = run_yt_dlp_json(&fb_args)
+            .await
+            .map_err(|e| format_fb_ig_error(raw_url, e, has_cookies))?;
+        let mut dash_live = None;
+        if let Some((u, is_hls)) = pick_playable_stream(&fb_info) {
+            if !is_hls && is_dash_url(&u) {
+                if let Some((live, _)) = inspect_dash_live_status(&u).await {
+                    dash_live = Some(live);
+                    if live {
+                        // The slice downloader reports a clear error if the CDN dropped the range.
+                        return download_fb_dash_dvr_slice(
+                            raw_url,
+                            &u,
+                            start_sec,
+                            end_sec,
+                            &output_dir.join(&base_name),
+                            quality,
+                            accurate,
+                            &on_progress,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        if dash_live == Some(false) || !probe.is_live {
+            return download_full_then_trim(
+                raw_url,
+                probe.duration,
+                start_sec,
+                end_sec,
+                &output_dir.join(&base_name),
+                quality,
+                accurate,
+                cookies_from_browser,
+                &on_progress,
+            )
+            .await;
+        }
+    }
+
     if !probe.is_live {
         return run_ytdlp_ffmpeg_sections(
             raw_url,
@@ -1500,44 +1679,6 @@ where
             "This Kick live stream does not have an ongoing DVR/VOD recording enabled.\nOnly live-edge (~15s) is available — use From Now mode instead."
                 .to_string(),
         );
-    }
-
-    // Facebook/Instagram Live MPD full-DVR slice downloader (leaves YT/Kick/Twitch untouched).
-    if is_facebook_url(raw_url) || is_instagram_url(raw_url) {
-        let mut fb_args = vec![
-            "-J".to_string(),
-            "--no-warnings".to_string(),
-            "--no-playlist".to_string(),
-            "--no-live-from-start".to_string(),
-        ];
-        append_cookie_args(&mut fb_args, cookies_from_browser);
-        fb_args.push(effective_url.clone());
-        let has_cookies = has_selected_cookies(cookies_from_browser);
-        if let Ok(fb_info) = run_yt_dlp_json(&fb_args).await {
-            if let Some((u, is_hls)) = pick_playable_stream(&fb_info) {
-                if !is_hls && is_dash_url(&u) {
-                    if let Some((true, true)) = inspect_dash_live_status(&u).await {
-                        return download_fb_dash_dvr_slice(
-                            raw_url,
-                            &u,
-                            start_sec,
-                            end_sec,
-                            &output_dir.join(&base_name),
-                            quality,
-                            accurate,
-                            &on_progress,
-                        )
-                        .await;
-                    }
-                }
-            }
-        } else {
-            return Err(format_fb_ig_error(
-                raw_url,
-                "Facebook stream extraction failed.".to_string(),
-                has_cookies,
-            ));
-        }
     }
 
     let use_live_from_start = !is_kick_vod;

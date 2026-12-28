@@ -331,7 +331,8 @@ async function loadDirectStream(url) {
       const player = dashjs.MediaPlayer().create();
       player.updateSettings({
         streaming: {
-          buffer: { fastSwitchEnabled: true },
+          buffer: { fastSwitchEnabled: true, bufferTimeDefault: 20, bufferToKeep: 60 },
+          gaps: { jumpGaps: true, jumpLargeGaps: true, enableStallFix: true },
           delay: { liveDelay: 6 },
           // Full DVR: never catch up / snap back to live edge after seeking back.
           liveCatchup: { enabled: false },
@@ -632,6 +633,26 @@ els.hlsVideo.addEventListener("ended", () => {
       els.hlsVideo.play().catch(() => {});
     }, 1500);
   }
+});
+
+// Live DASH only keeps a short window: after a long pause the playhead can fall
+// outside it and never resume. If play makes no progress, jump back into range.
+let stallTimer = null;
+els.hlsVideo.addEventListener("play", () => {
+  clearTimeout(stallTimer);
+  if (!state.dashInstance) return;
+  const startedAt = els.hlsVideo.currentTime;
+  stallTimer = setTimeout(() => {
+    const v = els.hlsVideo;
+    if (!state.dashInstance || v.paused || v.currentTime > startedAt + 0.5) return;
+    const r = v.seekable;
+    if (!r || r.length === 0) return;
+    const first = r.start(0);
+    const last = r.end(r.length - 1);
+    const t = v.currentTime;
+    v.currentTime = t < first || t > last - 2 ? Math.max(first, last - 8) : t + 0.5;
+    els.previewIndicator.textContent = "Playback was stuck, moved to an available position.";
+  }, 4000);
 });
 
 els.markStartBtn.onclick = markStart;
