@@ -7,6 +7,7 @@ const state = {
   videoId: null,
   playerMode: "none", // "yt" | "hls"
   hlsInstance: null,
+  dashInstance: null,
   isLive: false,
   ytDuration: 0,
   ytCurrentTime: 0,
@@ -245,6 +246,9 @@ function showPlayerMode(mode) {
     els.ytFrame.classList.remove("hidden");
     els.hlsVideo.classList.add("hidden");
     els.hlsVideo.pause();
+    if (state.dashInstance) {
+      try { state.dashInstance.pause(); } catch (_) {}
+    }
     els.playerModeBadge.textContent = "YouTube DVR Player";
     els.switchModeBtn.textContent = "Direct HLS";
   } else {
@@ -272,12 +276,24 @@ async function loadDirectStream(url) {
     state.hlsInstance.destroy();
     state.hlsInstance = null;
   }
+  if (state.dashInstance) {
+    try { state.dashInstance.reset(); } catch (_) {}
+    state.dashInstance = null;
+  }
   try {
     const data = await invoke("cmd_get_browser_stream", {
       url,
       cookiesFromBrowser: els.cookiesSelect.value || null,
     });
-    if (data.has_dvr) {
+    if (data.is_dash) {
+      if (data.has_dvr) {
+        els.playerModeBadge.textContent = "Direct DASH • Full DVR";
+        els.previewIndicator.textContent = "Full timeline loaded — scrub anywhere from 00:00:00";
+      } else {
+        els.playerModeBadge.textContent = "Direct DASH • Live Edge";
+        els.previewIndicator.textContent = "Live-edge stream (~20s buffer) — use 'Record 3 min From Now'";
+      }
+    } else if (data.has_dvr) {
       els.playerModeBadge.textContent = "Direct HLS • Full DVR";
       els.previewIndicator.textContent = "Full timeline loaded — scrub anywhere from 00:00:00";
     } else {
@@ -311,6 +327,14 @@ async function loadDirectStream(url) {
         els.previewIndicator.textContent = `Playback error (${err.details}). Press Load to retry.`;
       });
       state.hlsInstance = hls;
+    } else if (data.is_dash && window.dashjs) {
+      const player = dashjs.MediaPlayer().create();
+      player.initialize(els.hlsVideo, playableUrl, true);
+      player.on(dashjs.MediaPlayer.events.ERROR, (ev) => {
+        const msg = ev && ev.error && ev.error.message ? ev.error.message : "DASH playback error";
+        els.previewIndicator.textContent = `Playback error (${msg}). Press Load to retry.`;
+      });
+      state.dashInstance = player;
     } else {
       els.hlsVideo.src = playableUrl;
       els.hlsVideo.play().catch(() => {});
@@ -575,6 +599,8 @@ function jumpToLive() {
   } else if (state.playerMode === "hls") {
     if (state.hlsInstance && Number.isFinite(state.hlsInstance.liveSyncPosition)) {
       els.hlsVideo.currentTime = state.hlsInstance.liveSyncPosition;
+    } else if (state.dashInstance && els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
+      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 2);
     } else if (els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
       els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 8);
     }
@@ -687,11 +713,14 @@ els.checkGhBtn.onclick = async () => {
   }
 };
 
-async function refreshCookiesStatus() {
+async function refreshCookiesStatus(autoSelect = false) {
   try {
     const st = await invoke("cmd_get_cookies_status");
     if (st.has_file) {
       els.cookiesStatusLabel.innerHTML = `<span class="status-done">Saved (${st.line_count} lines)</span>`;
+      if (autoSelect && !els.cookiesSelect.value) {
+        els.cookiesSelect.value = "file";
+      }
     } else {
       els.cookiesStatusLabel.textContent = "Not set";
     }
@@ -788,6 +817,7 @@ async function init() {
   });
 
   refreshJobs();
+  refreshCookiesStatus(true);
   updateTimelineAndLength();
   checkStartupUpdate();
 }

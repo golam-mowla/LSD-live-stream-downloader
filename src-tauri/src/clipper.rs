@@ -35,6 +35,7 @@ pub struct BrowserStreamResult {
     pub stream_url: String,
     pub proxy_url: String,
     pub is_hls: bool,
+    pub is_dash: bool,
     pub has_dvr: bool,
     pub effective_url: String,
 }
@@ -300,6 +301,87 @@ pub async fn resolve_dvr_url(raw_url: &str, cookies_from_browser: Option<&str>) 
     (raw_url.to_string(), false)
 }
 
+fn is_facebook_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_lowercase();
+    lower.contains("facebook.com") || lower.contains("fb.watch")
+}
+
+fn is_instagram_url(raw_url: &str) -> bool {
+    raw_url.to_lowercase().contains("instagram.com")
+}
+
+fn is_dash_url(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url).to_lowercase();
+    path.ends_with(".mpd")
+}
+
+fn has_selected_cookies(cookies_from_browser: Option<&str>) -> bool {
+    match cookies_from_browser.filter(|b| !b.is_empty()) {
+        Some("file") => cookies_file_path().is_file(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn format_fb_ig_error(raw_url: &str, err: String, has_cookies: bool) -> String {
+    let lower = err.to_lowercase();
+    if is_instagram_url(raw_url) {
+        if lower.contains("accounts/login")
+            || lower.contains("login required")
+            || lower.contains("empty media response")
+            || lower.contains("unsupported url")
+        {
+            if !has_cookies {
+                return "Instagram requires logged-in cookies. Import a cookies.txt containing .instagram.com cookies in Settings, then select 'Saved cookies.txt' (or your browser). Note: active Instagram Live streams are not supported by yt-dlp.".to_string();
+            }
+            return "Instagram rejected this URL or redirected to login. Make sure your cookies.txt includes valid .instagram.com cookies (not only Facebook cookies). Note: active Instagram Live streams are not supported by yt-dlp.".to_string();
+        }
+    } else if is_facebook_url(raw_url) {
+        if lower.contains("cannot parse data") || lower.contains("login") || lower.contains("not available") {
+            if !has_cookies {
+                return "Facebook requires cookies for this video/live stream. Import a Netscape cookies.txt in Settings and select 'Saved cookies.txt' (and update yt-dlp in Settings → Dependencies).".to_string();
+            }
+            return format!("{err}\nTip: Update yt-dlp in Settings → Dependencies and make sure your .facebook.com cookies are fresh.");
+        }
+    }
+    err
+}
+
+fn parse_iso_duration_secs(raw: &str) -> Option<f64> {
+    let re = Regex::new(r"^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$").ok()?;
+    let caps = re.captures(raw.trim())?;
+    let h: f64 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0.0);
+    let m: f64 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0.0);
+    let s: f64 = caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0.0);
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let mut req = client.get(mpd_url).header(reqwest::header::USER_AGENT, "Mozilla/5.0");
+    if mpd_url.to_lowercase().contains("fbcdn.net") || mpd_url.to_lowercase().contains("facebook.com") {
+        req = req
+            .header(reqwest::header::ORIGIN, "https://www.facebook.com")
+            .header(reqwest::header::REFERER, "https://www.facebook.com/");
+    }
+    let resp = req.send().await.ok()?;
+    let xml = resp.text().await.ok()?;
+    let head = &xml[..xml.len().min(2048)];
+    let is_dynamic = head.contains(r#"type="dynamic""#);
+    if !is_dynamic {
+        return Some((false, true));
+    }
+    let ts_re = Regex::new(r#"timeShiftBufferDepth="([^"]+)""#).ok()?;
+    let dvr_secs = ts_re
+        .captures(head)
+        .and_then(|c| parse_iso_duration_secs(&c[1]))
+        .unwrap_or(0.0);
+    Some((true, dvr_secs > 120.0))
+}
+
 pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> Result<ProbeResult, String> {
     let (effective_url, used_kick_vod) = resolve_dvr_url(raw_url, cookies_from_browser).await;
     let mut args = vec![
@@ -310,7 +392,10 @@ pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> 
     append_cookie_args(&mut args, cookies_from_browser);
     args.push(effective_url);
 
-    let info = run_yt_dlp_json(&args).await?;
+    let has_cookies = has_selected_cookies(cookies_from_browser);
+    let info = run_yt_dlp_json(&args)
+        .await
+        .map_err(|e| format_fb_ig_error(raw_url, e, has_cookies))?;
     let title = info
         .get("title")
         .or_else(|| info.get("id"))
@@ -318,8 +403,19 @@ pub async fn probe_stream(raw_url: &str, cookies_from_browser: Option<&str>) -> 
         .unwrap_or(raw_url)
         .to_string();
     // A Kick ongoing-VOD URL reports is_live=false, but the stream is still being recorded.
-    let is_live = used_kick_vod || info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut is_live = used_kick_vod || info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
     let duration = info.get("duration").and_then(|v| v.as_f64());
+
+    // Facebook live MPD streams often return is_live=null and duration=null from yt-dlp.
+    if !is_live && duration.is_none() && is_facebook_url(raw_url) {
+        if let Some((u, is_hls)) = pick_playable_stream(&info) {
+            if !is_hls && is_dash_url(&u) {
+                if let Some((dash_live, _)) = inspect_dash_live_status(&u).await {
+                    is_live = dash_live;
+                }
+            }
+        }
+    }
 
     Ok(ProbeResult {
         title,
@@ -391,6 +487,26 @@ pub fn pick_playable_stream(info: &Value) -> Option<(String, bool)> {
                 return Some((u.to_string(), false));
             }
         }
+
+        // MPEG-DASH fallback (e.g. Facebook Live returns ext=mpd without HLS/MP4).
+        let dash: Vec<&Value> = fmts
+            .iter()
+            .filter(|f| {
+                let url = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("");
+                !url.is_empty() && (ext == "mpd" || is_dash_url(url))
+            })
+            .collect();
+        if let Some(best) = dash.iter().max_by_key(|f| {
+            let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let fid = f.get("format_id").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let hd_bonus = if fid.contains("hd") { 1 } else { 0 };
+            (hd_bonus, h)
+        }) {
+            if let Some(u) = best.get("url").and_then(|v| v.as_str()) {
+                return Some((u.to_string(), false));
+            }
+        }
     }
 
     if let Some(u) = info.get("url").and_then(|v| v.as_str()) {
@@ -408,6 +524,7 @@ pub async fn extract_browser_stream(
 ) -> Result<BrowserStreamResult, String> {
     let (effective_url, used_kick_vod) = resolve_dvr_url(raw_url, cookies_from_browser).await;
     let is_kick_vod = used_kick_vod || is_kick_vod_url(&effective_url);
+    let has_cookies = has_selected_cookies(cookies_from_browser);
 
     let mut base_args = vec![
         "-J".to_string(),
@@ -422,6 +539,13 @@ pub async fn extract_browser_stream(
         args.push("--no-live-from-start".to_string());
         args.push(effective_url.clone());
         run_yt_dlp_json(&args).await?
+    } else if is_facebook_url(raw_url) || is_instagram_url(raw_url) {
+        let mut args = base_args.clone();
+        args.push("--no-live-from-start".to_string());
+        args.push(effective_url.clone());
+        run_yt_dlp_json(&args)
+            .await
+            .map_err(|e| format_fb_ig_error(raw_url, e, has_cookies))?
     } else {
         let mut args = base_args.clone();
         args.push("--live-from-start".to_string());
@@ -442,15 +566,26 @@ pub async fn extract_browser_stream(
 
     let (stream_url, is_hls) = pick_playable_stream(&info)
         .ok_or_else(|| "No browser-playable stream URL found for this link.".to_string())?;
+    let is_dash = !is_hls && is_dash_url(&stream_url);
 
-    let is_live = info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut is_live = info.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
     let is_kick_ch = is_kick_channel_url(raw_url).is_some();
-    let has_dvr = (!is_live) || is_kick_vod || (used_live_from_start && !is_kick_ch);
+    let mut has_dvr = (!is_live) || is_kick_vod || (used_live_from_start && !is_kick_ch);
+
+    if is_dash && is_facebook_url(raw_url) {
+        if let Some((dash_live, dash_has_dvr)) = inspect_dash_live_status(&stream_url).await {
+            is_live = dash_live;
+            has_dvr = if is_live { dash_has_dvr } else { true };
+        }
+    }
 
     let proxy_url = if is_hls {
         let enc: String = url::form_urlencoded::byte_serialize(stream_url.as_bytes()).collect();
         let live_flag = if used_kick_vod { "&live=1" } else { "" };
         format!("http://127.0.0.1:{proxy_port}/proxy?url={enc}{live_flag}")
+    } else if is_dash {
+        let enc: String = url::form_urlencoded::byte_serialize(stream_url.as_bytes()).collect();
+        format!("http://127.0.0.1:{proxy_port}/mpd_proxy?url={enc}")
     } else {
         stream_url.clone()
     };
@@ -459,6 +594,7 @@ pub async fn extract_browser_stream(
         stream_url,
         proxy_url,
         is_hls,
+        is_dash,
         has_dvr,
         effective_url,
     })

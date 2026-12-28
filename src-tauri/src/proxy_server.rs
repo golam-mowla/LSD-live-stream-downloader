@@ -1,6 +1,6 @@
 use axum::{
-    extract::{Query, State},
-    http::{header, StatusCode},
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     Router,
@@ -8,13 +8,17 @@ use axum::{
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU16, Ordering},
+    Arc,
+};
 use tokio::net::TcpListener;
 use url::Url;
 
 #[derive(Clone)]
 struct ProxyState {
     client: Client,
+    port: Arc<AtomicU16>,
 }
 
 #[derive(Deserialize)]
@@ -207,15 +211,233 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, Query(q): Query<Prox
         .into_response()
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bs = hex.as_bytes();
+    for chunk in bs.chunks_exact(2) {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        out.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn resolve_mpd_ref(base: &Url, raw_ref: &str) -> Option<String> {
+    let unescaped = raw_ref
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"");
+    // Preserve MPEG-DASH template tokens like $Time$, $Number$, $RepresentationID$, $Bandwidth$
+    let mut tokens: Vec<(String, String)> = Vec::new();
+    let tok_re = Regex::new(r"\$[A-Za-z0-9_%]+\$").expect("valid regex");
+    let protected = tok_re.replace_all(&unescaped, |caps: &regex::Captures| {
+        let marker = format!("__LSD_DASH_TOK_{}__", tokens.len());
+        tokens.push((marker.clone(), caps[0].to_string()));
+        marker
+    });
+    let joined = base.join(protected.as_ref()).ok()?.to_string();
+    let mut restored = joined;
+    for (marker, orig) in tokens {
+        restored = restored.replace(&marker, &orig);
+    }
+    Some(restored)
+}
+
+fn rewrite_mpd_url_to_proxy(abs_url: &str, proxy_port: u16) -> Option<String> {
+    let parsed = Url::parse(abs_url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    if !origin.starts_with("http://") && !origin.starts_with("https://") {
+        return None;
+    }
+    let origin_hex = hex_encode(origin.as_bytes());
+    let path_and_query = if let Some(q) = parsed.query() {
+        format!("{}?{q}", parsed.path())
+    } else {
+        parsed.path().to_string()
+    };
+    let rewritten = format!("http://127.0.0.1:{proxy_port}/dash/{origin_hex}{path_and_query}");
+    Some(rewritten.replace('&', "&amp;"))
+}
+
+pub fn rewrite_mpd_for_proxy(mpd_xml: &str, mpd_url: &str, proxy_port: u16) -> String {
+    let Ok(base) = Url::parse(mpd_url) else {
+        return mpd_xml.to_string();
+    };
+    let attr_re = Regex::new(r#"(initialization|media)="([^"]+)""#).expect("valid regex");
+    let base_re = Regex::new(r#"<BaseURL>([^<]+)</BaseURL>"#).expect("valid regex");
+
+    let step1 = attr_re.replace_all(mpd_xml, |caps: &regex::Captures| {
+        let attr = &caps[1];
+        let raw = &caps[2];
+        if let Some(abs) = resolve_mpd_ref(&base, raw) {
+            if let Some(proxied) = rewrite_mpd_url_to_proxy(&abs, proxy_port) {
+                return format!(r#"{attr}="{proxied}""#);
+            }
+        }
+        caps[0].to_string()
+    });
+
+    base_re
+        .replace_all(&step1, |caps: &regex::Captures| {
+            let raw = caps[1].trim();
+            if let Some(abs) = resolve_mpd_ref(&base, raw) {
+                if let Some(proxied) = rewrite_mpd_url_to_proxy(&abs, proxy_port) {
+                    return format!("<BaseURL>{proxied}</BaseURL>");
+                }
+            }
+            caps[0].to_string()
+        })
+        .to_string()
+}
+
+fn is_fb_cdn_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("fbcdn.net") || lower.contains("facebook.com") || lower.contains("fbsbx.com")
+}
+
+async fn handle_mpd_proxy(
+    State(state): State<Arc<ProxyState>>,
+    Query(q): Query<ProxyQuery>,
+) -> Response {
+    if !q.url.starts_with("http://") && !q.url.starts_with("https://") {
+        return (StatusCode::BAD_REQUEST, "Invalid URL").into_response();
+    }
+
+    let mut req = state.client.get(&q.url).header(header::USER_AGENT, "Mozilla/5.0");
+    if is_fb_cdn_url(&q.url) {
+        req = req
+            .header(header::ORIGIN, "https://www.facebook.com")
+            .header(header::REFERER, "https://www.facebook.com/");
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("MPD proxy fetch error: {e}")).into_response(),
+    };
+    let status = resp.status();
+    let final_url = resp.url().to_string();
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("MPD proxy read error: {e}")).into_response(),
+    };
+
+    if !status.is_success() {
+        return (
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+            bytes,
+        )
+            .into_response();
+    }
+
+    let port = state.port.load(Ordering::Relaxed);
+    let xml = String::from_utf8_lossy(&bytes);
+    let rewritten = rewrite_mpd_for_proxy(&xml, &final_url, port);
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/dash+xml"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_EXPOSE_HEADERS, "Date, Content-Length, Content-Range"),
+        ],
+        rewritten,
+    )
+        .into_response()
+}
+
+async fn handle_dash_segment(
+    State(state): State<Arc<ProxyState>>,
+    Path((origin_hex, rest)): Path<(String, String)>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(origin_bytes) = hex_decode(&origin_hex) else {
+        return (StatusCode::BAD_REQUEST, "Invalid origin").into_response();
+    };
+    let Ok(origin) = String::from_utf8(origin_bytes) else {
+        return (StatusCode::BAD_REQUEST, "Invalid origin utf8").into_response();
+    };
+    if !origin.starts_with("http://") && !origin.starts_with("https://") {
+        return (StatusCode::BAD_REQUEST, "Invalid origin scheme").into_response();
+    }
+    let query_part = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let target_url = format!("{origin}/{rest}{query_part}");
+
+    let mut req = state
+        .client
+        .get(&target_url)
+        .header(header::USER_AGENT, "Mozilla/5.0");
+    if is_fb_cdn_url(&target_url) {
+        req = req
+            .header(header::ORIGIN, "https://www.facebook.com")
+            .header(header::REFERER, "https://www.facebook.com/");
+    }
+    if let Some(range) = headers.get(header::RANGE) {
+        req = req.header(header::RANGE, range);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("DASH seg fetch error: {e}")).into_response(),
+    };
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_range = resp
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("DASH seg read error: {e}")).into_response(),
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Date, Content-Length, Content-Range");
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    builder
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Response build error").into_response())
+}
+
 pub async fn start_local_server() -> Result<u16, String> {
     let client = Client::builder()
         .build()
         .map_err(|e| format!("Failed creating proxy HTTP client: {e}"))?;
-    let state = Arc::new(ProxyState { client });
+    let port_cell = Arc::new(AtomicU16::new(0));
+    let state = Arc::new(ProxyState {
+        client,
+        port: port_cell.clone(),
+    });
 
     let app = Router::new()
         .route("/yt_embed.html", get(handle_yt_embed))
         .route("/proxy", get(handle_proxy))
+        .route("/mpd_proxy", get(handle_mpd_proxy))
+        .route("/dash/{origin_hex}/{*rest}", get(handle_dash_segment))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -225,6 +447,7 @@ pub async fn start_local_server() -> Result<u16, String> {
         .local_addr()
         .map_err(|e| format!("Failed reading local port: {e}"))?
         .port();
+    port_cell.store(port, Ordering::Relaxed);
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
