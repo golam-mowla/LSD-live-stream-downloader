@@ -270,14 +270,80 @@ fn rewrite_mpd_url_to_proxy(abs_url: &str, proxy_port: u16) -> Option<String> {
     Some(rewritten.replace('&', "&amp;"))
 }
 
-pub fn rewrite_mpd_for_proxy(mpd_xml: &str, mpd_url: &str, proxy_port: u16) -> String {
-    let Ok(base) = Url::parse(mpd_url) else {
+pub fn expand_fb_dash_dvr_timeline(mpd_xml: &str) -> String {
+    if !mpd_xml.contains("FBStartPts=") || !mpd_xml.contains("FBAverageDuration=") {
         return mpd_xml.to_string();
+    }
+    let tl_re = Regex::new(r"(?s)<SegmentTimeline([^>]*)>(.*?)</SegmentTimeline>")
+        .expect("valid regex");
+    let start_re = Regex::new(r#"FBStartPts="(\d+)""#).expect("valid regex");
+    let dur_re = Regex::new(r#"FBAverageDuration="(\d+)""#).expect("valid regex");
+    let first_s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).expect("valid regex");
+    let ts_depth_re = Regex::new(r#"timeShiftBufferDepth="PT[^"]+""#).expect("valid regex");
+
+    let mut max_secs: u64 = 0;
+    let expanded = tl_re.replace_all(mpd_xml, |caps: &regex::Captures| {
+        let attrs = &caps[1];
+        let body = &caps[2];
+        let (Some(ms), Some(md), Some(mf)) = (
+            start_re.captures(attrs),
+            dur_re.captures(attrs),
+            first_s_re.captures(body),
+        ) else {
+            return caps[0].to_string();
+        };
+        let (Ok(start_pts), Ok(avg_d), Ok(first_t)) = (
+            ms[1].parse::<u64>(),
+            md[1].parse::<u64>(),
+            mf[1].parse::<u64>(),
+        ) else {
+            return caps[0].to_string();
+        };
+        if avg_d == 0 || first_t <= start_pts {
+            return caps[0].to_string();
+        }
+        let diff = first_t - start_pts;
+        let count = diff / avg_d;
+        let rem = diff % avg_d;
+        let secs = (diff + 60_000) / 1000;
+        if secs > max_secs {
+            max_secs = secs;
+        }
+        let mut prefix = String::new();
+        if count > 0 {
+            prefix.push_str(&format!(
+                "\n            <S t=\"{start_pts}\" d=\"{avg_d}\" r=\"{}\"/>",
+                count - 1
+            ));
+        }
+        if rem > 0 {
+            prefix.push_str(&format!(
+                "\n            <S t=\"{}\" d=\"{rem}\"/>",
+                start_pts + count * avg_d
+            ));
+        }
+        format!("<SegmentTimeline{attrs}>{prefix}{body}</SegmentTimeline>")
+    });
+
+    if max_secs > 20 {
+        let depth = (max_secs + 3600).max(86_400);
+        ts_depth_re
+            .replace(&expanded, format!(r#"timeShiftBufferDepth="PT{depth}S""#))
+            .to_string()
+    } else {
+        expanded.to_string()
+    }
+}
+
+pub fn rewrite_mpd_for_proxy(mpd_xml: &str, mpd_url: &str, proxy_port: u16) -> String {
+    let mpd_xml = expand_fb_dash_dvr_timeline(mpd_xml);
+    let Ok(base) = Url::parse(mpd_url) else {
+        return mpd_xml;
     };
     let attr_re = Regex::new(r#"(initialization|media)="([^"]+)""#).expect("valid regex");
     let base_re = Regex::new(r#"<BaseURL>([^<]+)</BaseURL>"#).expect("valid regex");
 
-    let step1 = attr_re.replace_all(mpd_xml, |caps: &regex::Captures| {
+    let step1 = attr_re.replace_all(&mpd_xml, |caps: &regex::Captures| {
         let attr = &caps[1];
         let raw = &caps[2];
         if let Some(abs) = resolve_mpd_ref(&base, raw) {

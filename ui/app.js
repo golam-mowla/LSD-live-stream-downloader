@@ -329,6 +329,14 @@ async function loadDirectStream(url) {
       state.hlsInstance = hls;
     } else if (data.is_dash && window.dashjs) {
       const player = dashjs.MediaPlayer().create();
+      player.updateSettings({
+        streaming: {
+          buffer: { fastSwitchEnabled: true },
+          delay: { liveDelay: 6 },
+          // Full DVR: never catch up / snap back to live edge after seeking back.
+          liveCatchup: { enabled: false },
+        },
+      });
       player.initialize(els.hlsVideo, playableUrl, true);
       player.on(dashjs.MediaPlayer.events.ERROR, (ev) => {
         const msg = ev && ev.error && ev.error.message ? ev.error.message : "DASH playback error";
@@ -600,7 +608,7 @@ function jumpToLive() {
     if (state.hlsInstance && Number.isFinite(state.hlsInstance.liveSyncPosition)) {
       els.hlsVideo.currentTime = state.hlsInstance.liveSyncPosition;
     } else if (state.dashInstance && els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
-      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 2);
+      els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 6);
     } else if (els.hlsVideo.seekable && els.hlsVideo.seekable.length > 0) {
       els.hlsVideo.currentTime = Math.max(0, els.hlsVideo.seekable.end(els.hlsVideo.seekable.length - 1) - 8);
     }

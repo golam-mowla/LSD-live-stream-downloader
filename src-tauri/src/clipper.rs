@@ -374,6 +374,12 @@ async fn inspect_dash_live_status(mpd_url: &str) -> Option<(bool, bool)> {
     if !is_dynamic {
         return Some((false, true));
     }
+    // Facebook/Meta Live MPDs hide past segments behind timeShiftBufferDepth="PT20S",
+    // even though the CDN serves every 2s segment starting at FBStartPts.
+    let has_fb_full_dvr = xml.contains("FBStartPts=") && xml.contains("FBAverageDuration=");
+    if has_fb_full_dvr {
+        return Some((true, true));
+    }
     let ts_re = Regex::new(r#"timeShiftBufferDepth="([^"]+)""#).ok()?;
     let dvr_secs = ts_re
         .captures(head)
@@ -1067,6 +1073,284 @@ where
     trim_res
 }
 
+async fn download_fb_dash_dvr_slice<F>(
+    raw_url: &str,
+    mpd_url: &str,
+    start_sec: f64,
+    end_sec: f64,
+    final_output: &Path,
+    quality: &str,
+    accurate: bool,
+    on_progress: &F,
+) -> Result<(), String>
+where
+    F: Fn(ClipProgress) + Send + Sync,
+{
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let mut req = client.get(mpd_url).header(reqwest::header::USER_AGENT, "Mozilla/5.0");
+    if is_facebook_url(raw_url) || mpd_url.to_lowercase().contains("fbcdn.net") {
+        req = req
+            .header(reqwest::header::ORIGIN, "https://www.facebook.com")
+            .header(reqwest::header::REFERER, "https://www.facebook.com/");
+    }
+    let xml = req
+        .send()
+        .await
+        .map_err(|e| format!("MPD fetch failed: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("MPD read failed: {e}"))?;
+
+    let base_url = Url::parse(mpd_url).map_err(|e| format!("Invalid MPD URL: {e}"))?;
+    let rep_re = Regex::new(r"(?s)<Representation\b([^>]*)>(.*?)</Representation>")
+        .expect("valid regex");
+    let attr_val = |hay: &str, key: &str| -> Option<String> {
+        let pat = format!(r#"{key}="([^"]+)""#);
+        let re = Regex::new(&pat).ok()?;
+        Some(
+            re.captures(hay)?[1]
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\""),
+        )
+    };
+
+    #[derive(Clone)]
+    struct FbRep {
+        height: i64,
+        bandwidth: i64,
+        timescale: f64,
+        init_url: String,
+        media_tpl: String,
+        start_pts: u64,
+        avg_d: u64,
+        last_t: u64,
+    }
+
+    let mut videos: Vec<FbRep> = Vec::new();
+    let mut audios: Vec<FbRep> = Vec::new();
+    let s_re = Regex::new(r#"<S\s+t="(\d+)"\s+d="(\d+)""#).expect("valid regex");
+
+    for caps in rep_re.captures_iter(&xml) {
+        let attrs = &caps[1];
+        let body = &caps[2];
+        let mime = attr_val(attrs, "mimeType").unwrap_or_default();
+        let is_video = mime.starts_with("video/");
+        let is_audio = mime.starts_with("audio/");
+        if !is_video && !is_audio {
+            continue;
+        }
+        let (Some(init_raw), Some(media_raw), Some(sp), Some(ad)) = (
+            attr_val(body, "initialization"),
+            attr_val(body, "media"),
+            attr_val(body, "FBStartPts").and_then(|s| s.parse::<u64>().ok()),
+            attr_val(body, "FBAverageDuration").and_then(|s| s.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let ts = attr_val(body, "timescale")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1000.0);
+        let last_t = s_re
+            .captures_iter(body)
+            .last()
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .unwrap_or(sp);
+        let init_url = base_url
+            .join(&init_raw)
+            .map(|u| u.to_string())
+            .unwrap_or(init_raw);
+        // Protect $Time$ while resolving relative path
+        let media_prot = media_raw.replace("$Time$", "__LSD_TIME__");
+        let media_tpl = base_url
+            .join(&media_prot)
+            .map(|u| u.to_string())
+            .unwrap_or(media_prot)
+            .replace("__LSD_TIME__", "$Time$");
+        let rep = FbRep {
+            height: attr_val(attrs, "height")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0),
+            bandwidth: attr_val(attrs, "bandwidth")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0),
+            timescale: ts.max(1.0),
+            init_url,
+            media_tpl,
+            start_pts: sp,
+            avg_d: ad.max(1),
+            last_t,
+        };
+        if is_video {
+            videos.push(rep);
+        } else {
+            audios.push(rep);
+        }
+    }
+
+    let audio_only = quality.trim().eq_ignore_ascii_case("audio");
+    let mut selected: Vec<(FbRep, &'static str)> = Vec::new();
+    if !audio_only {
+        let cap: Option<i64> = match quality.trim().to_lowercase().as_str() {
+            "best" | "" => None,
+            q => q.trim_end_matches('p').parse::<i64>().ok(),
+        };
+        let picked = videos
+            .iter()
+            .filter(|r| match cap {
+                Some(c) => r.height <= c,
+                None => true,
+            })
+            .max_by_key(|r| (r.height, r.bandwidth))
+            .or_else(|| videos.iter().max_by_key(|r| (r.height, r.bandwidth)))
+            .cloned()
+            .ok_or_else(|| "No Facebook DASH video track found.".to_string())?;
+        selected.push((picked, "m4v"));
+    }
+    if let Some(a) = audios.iter().max_by_key(|r| r.bandwidth).cloned() {
+        selected.push((a, "m4a"));
+    }
+    if selected.is_empty() {
+        return Err("No Facebook DASH audio/video tracks found.".to_string());
+    }
+
+    // Build exact segment timestamp ranges per track
+    let mut tracks: Vec<(FbRep, Vec<u64>, PathBuf)> = Vec::new();
+    let tmp_dir = std::env::temp_dir().join(format!("lsd_fbdash_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Temp dir error: {e}"))?;
+
+    let mut total_frags: usize = 0;
+    for (idx, (rep, ext)) in selected.into_iter().enumerate() {
+        let start_pts = rep.start_pts as f64;
+        let avg_d = rep.avg_d as f64;
+        let req_start_t = ((start_sec - 2.0).max(0.0) * rep.timescale).max(start_pts);
+        let req_end_t = (end_sec + 4.0) * rep.timescale;
+        let first_idx = ((req_start_t - start_pts) / avg_d).floor().max(0.0) as u64;
+        let max_idx = rep.last_t.saturating_sub(rep.start_pts) / rep.avg_d;
+        let last_idx = (((req_end_t - start_pts) / avg_d).ceil().max(0.0) as u64).min(max_idx);
+        let mut ts_list = Vec::new();
+        let mut i = first_idx;
+        while i <= last_idx {
+            ts_list.push(rep.start_pts + i * rep.avg_d);
+            i += 1;
+        }
+        if ts_list.is_empty() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("Requested timestamps are outside the available Facebook Live range.".to_string());
+        }
+        total_frags += ts_list.len() + 1;
+        let out_path = tmp_dir.join(format!("track_{idx}.{ext}"));
+        tracks.push((rep, ts_list, out_path));
+    }
+
+    let done = Arc::new(AtomicU64::new(0));
+    let bytes_total = Arc::new(AtomicU64::new(0));
+    let started_at = Instant::now();
+    let progress_lock = Arc::new(Mutex::new(()));
+    let mut stream_paths: Vec<PathBuf> = Vec::new();
+
+    for (rep, ts_list, out_path) in &tracks {
+        let mut urls = Vec::with_capacity(ts_list.len() + 1);
+        urls.push(rep.init_url.clone());
+        for t in ts_list {
+            urls.push(rep.media_tpl.replace("$Time$", &t.to_string()));
+        }
+        let client_c = client.clone();
+        let chunks = stream::iter(urls.into_iter().enumerate())
+            .map(|(i, u)| {
+                let c = client_c.clone();
+                async move {
+                    let mut last_err = String::new();
+                    for attempt in 0..4u32 {
+                        let res = c
+                            .get(&u)
+                            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+                            .header(reqwest::header::ORIGIN, "https://www.facebook.com")
+                            .header(reqwest::header::REFERER, "https://www.facebook.com/")
+                            .send()
+                            .await;
+                        match res {
+                            Ok(r) if r.status().is_success() => match r.bytes().await {
+                                Ok(b) => return Ok((i, b.to_vec())),
+                                Err(e) => last_err = e.to_string(),
+                            },
+                            Ok(r) => last_err = format!("HTTP {}", r.status()),
+                            Err(e) => last_err = e.to_string(),
+                        }
+                        if attempt < 3 {
+                            tokio::time::sleep(std::time::Duration::from_millis(350 * (attempt as u64 + 1))).await;
+                        }
+                    }
+                    Err(format!("Segment {i} failed: {last_err}"))
+                }
+            })
+            .buffered(8)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut file = tokio::fs::File::create(out_path)
+            .await
+            .map_err(|e| format!("Create temp stream error: {e}"))?;
+        for res in chunks {
+            let (_, data) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+            };
+            file.write_all(&data)
+                .await
+                .map_err(|e| format!("Write temp stream error: {e}"))?;
+            let df = done.fetch_add(1, Ordering::Relaxed) + 1;
+            let tb = bytes_total.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.1);
+            let speed = (tb as f64 / elapsed) as u64;
+            let pct = ((df as f64 / total_frags.max(1) as f64) * 85.0).min(85.0);
+            let _g = progress_lock.lock();
+            on_progress(ClipProgress {
+                stage: "downloading".to_string(),
+                percent: (pct * 10.0).round() / 10.0,
+                detail: format!(
+                    "{} • seg {df}/{total_frags} • {}/s",
+                    fmt_bytes(tb),
+                    fmt_bytes(speed)
+                ),
+            });
+        }
+        file.flush().await.ok();
+        stream_paths.push(out_path.clone());
+    }
+
+    let first_t = tracks[0].1[0] as f64 / tracks[0].0.timescale;
+    let file_start = probe_media_start_time(&stream_paths[0]).await.unwrap_or(first_t);
+    let offset_from_slice = (start_sec - first_t).max(0.0);
+    let trim_ss = if file_start > 5.0 && (file_start - first_t).abs() < 30.0 {
+        file_start + offset_from_slice
+    } else {
+        offset_from_slice
+    };
+
+    let out_ext = if audio_only { "m4a" } else { "mp4" };
+    let final_path = final_output.with_extension(out_ext);
+    let trim_res = merge_and_trim_ffmpeg(
+        &stream_paths,
+        &final_path,
+        trim_ss,
+        end_sec - start_sec,
+        accurate,
+        audio_only,
+        on_progress,
+    )
+    .await;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    trim_res
+}
+
 fn selected_protocols(info: &Value) -> Vec<String> {
     let mut protos = Vec::new();
     let req = info
@@ -1163,6 +1447,44 @@ where
             "This Kick live stream does not have an ongoing DVR/VOD recording enabled.\nOnly live-edge (~15s) is available — use From Now mode instead."
                 .to_string(),
         );
+    }
+
+    // Facebook Live MPD full-DVR slice downloader (leaves YT/Kick/Twitch untouched).
+    if is_facebook_url(raw_url) {
+        let mut fb_args = vec![
+            "-J".to_string(),
+            "--no-warnings".to_string(),
+            "--no-playlist".to_string(),
+            "--no-live-from-start".to_string(),
+        ];
+        append_cookie_args(&mut fb_args, cookies_from_browser);
+        fb_args.push(effective_url.clone());
+        let has_cookies = has_selected_cookies(cookies_from_browser);
+        if let Ok(fb_info) = run_yt_dlp_json(&fb_args).await {
+            if let Some((u, is_hls)) = pick_playable_stream(&fb_info) {
+                if !is_hls && is_dash_url(&u) {
+                    if let Some((true, true)) = inspect_dash_live_status(&u).await {
+                        return download_fb_dash_dvr_slice(
+                            raw_url,
+                            &u,
+                            start_sec,
+                            end_sec,
+                            &output_dir.join(&base_name),
+                            quality,
+                            accurate,
+                            &on_progress,
+                        )
+                        .await;
+                    }
+                }
+            }
+        } else {
+            return Err(format_fb_ig_error(
+                raw_url,
+                "Facebook stream extraction failed.".to_string(),
+                has_cookies,
+            ));
+        }
     }
 
     let use_live_from_start = !is_kick_vod;
